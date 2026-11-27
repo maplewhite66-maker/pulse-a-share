@@ -25,12 +25,15 @@ export function GlobalMarket({mode,revision,onLive,onIdeas}:{mode:Mode;revision:
       </div>
       {groups.map(([group,label])=><div key={group} className="global-section">
         <h3>{label}</h3>
-        <div className="global-grid">{data.rows.filter(r=>r.group===group).map(r=><article key={r.symbol} className="global-quote">
-          <div className="global-quote-top"><a href={externalUrl(r.url)} target="_blank" rel="noreferrer">{r.name} ↗</a><span className={'market-state '+r.status} title={r.error??''}>{state[r.status]}</span></div>
+        <div className="global-grid">{data.rows.filter(r=>r.group===group).map(r=>{
+          const href=externalUrl(r.url);
+          return <article key={r.symbol} className="global-quote">
+          <div className="global-quote-top">{href?<a href={href} target="_blank" rel="noreferrer">{r.name} ↗</a>:<span>{r.name}</span>}<span className={'market-state '+r.status} title={r.error??''}>{state[r.status]}</span></div>
           <div className="global-quote-price"><strong>{fmt(r.price,r.symbol==='CNH=X'?4:2)}</strong><small>{r.unit}</small><b className={tone(r.pct)}>{percent(r.pct)}</b></div>
           {r.close_date&&<div className="global-close"><span>美东 {r.close_date.slice(5)} 收盘 {fmt(r.close)}</span><b className={tone(r.close_pct)}>{percent(r.close_pct)}</b></div>}
           <div className="micro">{r.symbol} · {r.market_time?timeText(r.market_time):'等待行情'}{r.delay_minutes!=null? ' · 源标延迟 '+r.delay_minutes+' 分钟':''}</div>
-        </article>)}</div>
+        </article>;
+        })}</div>
       </div>)}
       <div className="research-foot">来源 Yahoo Finance / 新浪财经。时间为北京时间，收盘日期按美东交易日。期货为报价源近月连续代码，涨跌按上一日线收价，换月与延时会影响比较。CFD独立列示，按源端前结算/参考价计算涨跌，不替代交易所期货。外盘规则使用有效行情供研判。</div>
     </>}

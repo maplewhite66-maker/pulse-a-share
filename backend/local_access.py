@@ -72,6 +72,8 @@ class LocalAccess:
                 ]
                 if protected:
                     message["headers"].append((b"cache-control", b"no-store"))
+                elif path.startswith("/assets/") and scope["method"] in {"GET", "HEAD"} and message.get("status", 200) == 200:
+                    message["headers"].append((b"cache-control", b"public, max-age=31536000, immutable"))
                 elif any(name == b"content-type" and value.startswith(b"text/html") for name, value in message["headers"]):
                     message["headers"].append((b"cache-control", b"no-cache"))
             await send(message)

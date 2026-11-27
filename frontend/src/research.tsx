@@ -4,8 +4,9 @@ import {observe,TRACK_LIMIT,type Tracked,type Sample} from './tracking';
 
 export function ResearchSource({packet}:{packet:Packet<unknown>|null}){
   if(!packet)return null;
+  const href=externalUrl(packet.source_url);
   return <div className={'source'+(packet.error?' bad':'')}>
-    <span>{packet.source_url&&packet.source?<a href={externalUrl(packet.source_url)} target="_blank" rel="noreferrer">{packet.source} ↗</a>:packet.source||'行情源待确认'}</span>
+    <span>{href&&packet.source?<a href={href} target="_blank" rel="noreferrer">{packet.source} ↗</a>:packet.source||'行情源待确认'}</span>
     {packet.market_time&&<span>行情 {timeText(packet.market_time)}</span>}
     {packet.fetched_at&&<span>快照 {timeText(packet.fetched_at)}</span>}
     {packet.is_stale&&packet.data!=null&&<b>上次有效快照</b>}

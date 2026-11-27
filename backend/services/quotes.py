@@ -87,8 +87,12 @@ class QuoteBatcher:
                         sample = Sample(rows[code], stamp, packet["source"], packet["source_url"], loop.time())
                         self.samples[code] = sample
                         self.failures.pop(code, None)
-                        self.pending.pop(code).set_result(sample)
-                except (Unavailable, KeyError, ValueError, TypeError, AttributeError) as exc:
+                        future = self.pending.pop(code, None)
+                        if future and not future.done():
+                            future.set_result(sample)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
                     error = str(exc) if isinstance(exc, Unavailable) else "报价响应字段异常"
                     for code in codes:
                         if code in self.pending:
@@ -101,19 +105,24 @@ class QuoteBatcher:
                     self.failures = {code: v for code, v in self.failures.items() if v[0] > loop.time()}
         finally:
             self.task = None
+            if self.queue and not getattr(self, "closed", False):
+                self.task = asyncio.create_task(self.flush())
 
     def fail(self, code, error, cooldown):
         self.failures[code] = (asyncio.get_running_loop().time() + cooldown, error)
-        self.pending.pop(code).set_result(error)
+        future = self.pending.pop(code, None)
+        if future and not future.done():
+            future.set_result(error)
 
     async def close(self):
+        self.closed = True
+        self.queue.clear()
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
         for future in self.pending.values():
             future.cancel()
         self.pending.clear()
-        self.queue.clear()
 
 
 def quote_interval(mode, clock):

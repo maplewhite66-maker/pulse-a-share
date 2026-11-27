@@ -2,6 +2,8 @@
 **/__pycache__
 **/.pytest_cache
 **/.pulse
+frontend/dist
+frontend/tests
 .git
 .env
 *.jpg

@@ -192,12 +192,16 @@ class GlobalMarket:
 
     async def snapshot(self, current, *, wait=False):
         sina = await self.cache.get("live:global:sina-batch", 60, lambda: self.sina(current), defer=not wait, retry_delay=120)
-        sina_rows = {r["symbol"]:r for r in sina["data"] or []} if not sina["is_stale"] else {}
+        sina_all = {r["symbol"]: r for r in sina["data"] or []}
+        sina_fresh = not sina["is_stale"] or sina["error"] == "后台采集中"
+        sina_cash = {k: v for k, v in sina_all.items() if k in INSTRUMENTS} if sina_fresh else {}
+
         async def one(symbol):
-            if symbol in sina_rows:
-                return {**sina,"data":sina_rows[symbol]}
+            if symbol in sina_cash:
+                return {**sina, "data": sina_cash[symbol]}
             return await self.cache.get(f"live:global:{symbol}", 180,
                 lambda: self.quote(symbol, current), defer=not wait, retry_delay=900)
+
         packets = await asyncio.gather(*(one(symbol) for symbol in INSTRUMENTS))
         rows = []
         for (symbol, (name, group, unit)), packet in zip(INSTRUMENTS.items(), packets):
@@ -209,11 +213,14 @@ class GlobalMarket:
             if group in {"index", "commodity"} or symbol == "CNH=X":
                 max_age = 90 * 60
             status = ("loading" if packet["error"] == "后台采集中" else "missing") if not row else (
-                "stale" if age > max_age or packet["is_stale"] and packet["error"] != "后台采集中" else "available")
+                "stale" if age < -120 or age > max_age or packet["is_stale"] and packet["error"] != "后台采集中" else "available")
             rows.append({**(row or {"symbol":symbol,"name":name,"group":group,"unit":unit,"url":asset_url(symbol)}),
                          "status":status,"fetched_at":packet["fetched_at"],"error":packet["error"] if status != "available" else None})
-        for row in sina_rows.values():
+        for row in sina_all.values():
             if row["group"] == "cfd":
-                age = (current-datetime.fromisoformat(row["market_time"])).total_seconds()
-                rows.append({**row,"status":"available" if age <= 7200 else "stale", "fetched_at":sina["fetched_at"],"error":None})
+                age = (current - datetime.fromisoformat(row["market_time"])).total_seconds()
+                stale_cfd = age < -120 or age > 7200 or (sina["is_stale"] and sina["error"] != "后台采集中")
+                status = "stale" if stale_cfd else "available"
+                rows.append({**row, "status": status, "fetched_at": sina["fetched_at"],
+                             "error": sina["error"] if status != "available" else None})
         return {"rows":rows, "coverage":sum(r["status"] == "available" for r in rows), "total":len(rows), **context(rows)}

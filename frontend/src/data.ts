@@ -21,39 +21,79 @@ export type RoleData={roles:Record<string,Role[]>;sample:number;total:number;pri
 export type Tail={window:boolean;phase:string;day:string|null;items:{code:string;name:string;move:number;amount:Num;pct:Num;from:string;to:string;heat:Score}[];sectors:{name:string;kind:string;change:Num;rank_delta:Num;leader:string|null;leader_code:string|null}[]};
 export type News={id:string;title:string;url:string|null;time:string};
 
-export function saved<T>(key:string,fallback:T):T{
-  try {const value=localStorage.getItem('pulse2:'+key);return value===null?fallback:JSON.parse(value)} catch {return fallback}
+export function saved<T>(key:string,fallback:T|(()=>T),guard?:(value:unknown)=>value is T):T{
+  const initial=()=>typeof fallback==='function'?(fallback as ()=>T)():fallback;
+  try {
+    const raw=localStorage.getItem('pulse2:'+key);
+    if(raw===null)return initial();
+    const parsed:unknown=JSON.parse(raw);
+    return guard?guard(parsed)?parsed:initial():parsed as T;
+  } catch {return initial()}
 }
-export function useSaved<T>(key:string,fallback:T){
-  const [value,set]=useState(()=>saved(key,fallback));
+export function useSaved<T>(key:string,fallback:T|(()=>T),guard?:(value:unknown)=>value is T){
+  const [value,set]=useState(()=>saved(key,fallback,guard));
   useEffect(()=>{try{localStorage.setItem('pulse2:'+key,JSON.stringify(value))}catch{/* storage unavailable */}},[key,value]);
   return [value,set] as const;
 }
 export const failure=<T,>(mode:Mode,error:string):Packet<T>=>({data:null,source:null,source_url:null,fetched_at:null,market_time:null,error,is_stale:true,cached:false,mode});
-export function useFeed<T>(path:string|null,mode:Mode,interval:number,revision:number,body?:string){
+type FeedOptions={pauseHidden?:boolean;refreshOnRevision?:boolean};
+export function useFeed<T>(path:string|null,mode:Mode,interval:number,revision:number,body?:string,options?:FeedOptions){
   const url=path?path+(path.includes('?')?'&':'?')+'mode='+mode:'';
   const key=url?(body===undefined?url:url+' '+body):'';
+  const pauseHidden=options?.pauseHidden??true;
+  const refreshOnRevision=options?.refreshOnRevision??false;
+  const lastRevision=useRef(revision);
   const [state,set]=useState<{key:string;packet:Packet<T>}|null>(null);
   useEffect(()=>{
+    const manualRefresh=refreshOnRevision&&revision!==lastRevision.current;
+    lastRevision.current=revision;
     if(!key)return;
     const controller=new AbortController();
     let timer:number|undefined;
+    let inFlight=false;
+    let pendingVisible=false;
+    let forceRefresh=manualRefresh;
+    function schedule(){
+      if(!interval||controller.signal.aborted)return;
+      if(pauseHidden&&document.visibilityState==='hidden'){
+        pendingVisible=true;
+        return;
+      }
+      timer=window.setTimeout(()=>{void load()},interval);
+    }
     async function load(){
+      if(inFlight||controller.signal.aborted)return;
+      inFlight=true;
+      pendingVisible=false;
+      const target=forceRefresh?url+'&refresh=1':url;
+      forceRefresh=false;
       try{
         const request=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body};
-        const res=await fetch(url,{...request,signal:controller.signal,cache:'no-store'});
+        const res=await fetch(target,{...request,signal:controller.signal,cache:'no-store'});
         if(!res.ok)throw new Error('服务接口 HTTP '+res.status);
         const packet=await res.json() as Packet<T>;
         if(!controller.signal.aborted)set({key,packet});
       }catch(e){
         if(!controller.signal.aborted)set(prev=>({key,packet:{...(prev?.key===key?prev.packet:failure<T>(mode,'')),error:e instanceof Error?e.message:'请求失败',is_stale:true}}));
       }finally{
-        if(interval&&!controller.signal.aborted)timer=window.setTimeout(load,interval);
+        inFlight=false;
+        schedule();
       }
     }
+    function onVisible(){
+      if(document.visibilityState==='visible'&&pendingVisible&&!inFlight&&!controller.signal.aborted){
+        window.clearTimeout(timer);
+        void load();
+      }
+    }
+    if(pauseHidden&&interval)document.addEventListener('visibilitychange',onVisible);
     void load();
-    return ()=>{controller.abort();window.clearTimeout(timer)};
-  },[url,key,mode,interval,revision,body]);
+    return ()=>{
+      controller.abort();
+      window.clearTimeout(timer);
+      if(pauseHidden&&interval)document.removeEventListener('visibilitychange',onVisible);
+    };
+  },[url,key,mode,interval,revision,body,pauseHidden,refreshOnRevision]);
   return state?.key===key?state.packet:null;
 }
 type StreamState={mode:Mode;online:boolean;clock?:Clock;indices?:Packet<Quote[]>;quotes?:Packet<Quote[]>};
@@ -62,13 +102,15 @@ export function useStream(mode:Mode,codes:string,revision:number){
   desired.current=codes;
   const [state,set]=useState<StreamState>({mode,online:false});
   useEffect(()=>{
-    let ws:WebSocket,retry:number,watchdog:number,ended=false,delay=1200;
+    let ws:WebSocket,retry:number|undefined,watchdog:number|undefined,ended=false,delay=1200;
     let lastMessage=0,interval=mode==='demo'?5:8;
     function deadline(seconds:number){
       clearTimeout(watchdog);
       watchdog=window.setTimeout(()=>ws.close(),seconds*1000);
     }
     function connect(){
+      clearTimeout(retry);
+      retry=undefined;
       const subscribed=desired.current;
       ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws/market?mode='+mode+'&codes='+encodeURIComponent(subscribed));
       socket.current=ws;
@@ -95,15 +137,22 @@ export function useStream(mode:Mode,codes:string,revision:number){
       };
     }
     function resume(){
-      if(document.visibilityState==='visible'&&ws.readyState===WebSocket.OPEN&&Date.now()-lastMessage>interval*1000)
+      if(ended||document.visibilityState==='hidden')return;
+      if(ws.readyState===WebSocket.CLOSED){
+        delay=1200;
+        connect();
+      }else if(ws.readyState===WebSocket.OPEN&&Date.now()-lastMessage>interval*1000){
         ws.send(JSON.stringify({type:'refresh'}));
+      }
     }
     set(s=>s.mode===mode?{...s,online:false}:{mode,online:false});
     connect();
     document.addEventListener('visibilitychange',resume);
+    window.addEventListener('online',resume);
     return ()=>{
       ended=true;clearTimeout(retry);clearTimeout(watchdog);
       document.removeEventListener('visibilitychange',resume);
+      window.removeEventListener('online',resume);
       if(socket.current===ws)socket.current=null;
       ws.close();
     };
@@ -122,7 +171,7 @@ export function latestPacket<T>(stream?:Packet<T>|null,http?:Packet<T>|null){
   if(!stream)return http??null;
   if(!http)return stream;
   if(http.error&&http.data===null&&stream.data!==null)return {...stream,error:http.error,is_stale:true};
-  const time=(value:string|null)=>value?Date.parse(value):0;
+  const time=(value:string|null)=>{const parsed=value?Date.parse(value):0;return Number.isFinite(parsed)?parsed:0};
   return time(http.fetched_at)>=time(stream.fetched_at)?http:stream;
 }
 export function ticker(raw:string){

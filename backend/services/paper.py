@@ -386,7 +386,7 @@ class PaperAccount:
         previous = next((r["equity"] for r in reversed(a["reviews"]) if not r["partial"]), INITIAL)
         if not partial:
             a["peak"] = max(a["peak"], value)
-        drawdown = max(0, 1 - value/a["peak"])
+        drawdown = max(0, 1 - value/a["peak"]) if a["peak"] else 0
         if not partial:
             a["max_drawdown"] = max(a["max_drawdown"], drawdown)
         profile, reason, rate = risk_after_close(a, drawdown)
@@ -396,7 +396,7 @@ class PaperAccount:
         opened = [t for t in a["trades"] if t["entry_at"][:10] == day]
         closed = [t for t in a["trades"] if t["exit_at"] and t["exit_at"][:10] == day]
         weekly = sum(week_key(t["entry_at"][:10]) == week_key(day) for t in a["trades"])
-        a["reviews"].append({"day": day, "at": stamp, "equity": round(value, 2), "change": value/previous - 1,
+        a["reviews"].append({"day": day, "at": stamp, "equity": round(value, 2), "change": (value/previous - 1) if previous else 0,
             "drawdown": drawdown, "partial": partial, "opened": len(opened), "closed": len(closed),
             "wins": sum(t["net"] > 0 for t in closed), "realized": round(sum(t["net"] for t in closed), 2),
             "weekly": weekly, "weekly_gap": max(0, WEEKLY_TARGET - weekly), "profile": profile,

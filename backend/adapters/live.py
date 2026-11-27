@@ -193,11 +193,21 @@ class Live:
                 continue
             url = host + path
             try:
-                obj = (await self.get(url, {"param": param}, referer="https://gu.qq.com/")).json()
-                node = obj["data"][code]
-                items = node.get(mode + period, node.get(period))
+                raw = await self.get(url, {"param": param}, referer="https://gu.qq.com/")
+            except Unavailable:
+                self.k_cooldowns[host] = clock() + 45
+                continue
+            try:
+                obj = raw.json()
+                if not isinstance(obj, dict) or obj.get("code", 0) != 0:
+                    self.k_cooldowns[host] = clock() + 45
+                    continue
+                data_map = obj.get("data")
+                node = data_map.get(code) if isinstance(data_map, dict) else None
+                items = node.get(mode + period, node.get(period)) if isinstance(node, dict) else None
                 if not items:
-                    raise ValueError("无 K 线")
+                    # HTTP 200 with no bars for this symbol should not trigger a global host cooldown.
+                    continue
                 rows = {}
                 for f in items:
                     t = (datetime.strptime(f[0], "%Y%m%d%H%M").replace(tzinfo=SH).isoformat()
@@ -211,12 +221,12 @@ class Live:
                 unit = "股" if code.startswith(("sh688", "sh689")) else "手"
                 return response({"items": bars, "adjust": mode or "none", "volume_unit": unit},
                                 "腾讯 K 线 §1.2", url, bars[-1]["t"])
-            except (Unavailable, TypeError, ValueError, KeyError, AttributeError):
+            except (TypeError, ValueError, KeyError, AttributeError):
                 self.k_cooldowns[host] = clock() + 45
         raise Unavailable("腾讯 K 线各入口无可用数据。复权价异常时可试不复权")
 
     async def calendar(self, year, month):
-        payload = (await self.get(CALENDAR, {"month": f"{year}-{month}"}, referer="https://www.szse.cn/")).json()
+        payload = (await self.get(CALENDAR, {"month": f"{year}-{month:02d}"}, referer="https://www.szse.cn/")).json()
         raw = payload.get("data") or []
         dates = {date.fromisoformat(x["jyrq"]).isoformat(): str(x["jybz"]) for x in raw}
         expected = {date(year, month, i).isoformat() for i in range(1, calendar.monthrange(year, month)[1] + 1)}
@@ -268,7 +278,7 @@ class Live:
                 continue
             up, down = number(row.get("f104")), number(row.get("f105"))
             code, exchange = str(row.get("f207", "")), str(row.get("f208", ""))
-            leader_code = ({"1":"sh","0":"sz"}.get(exchange, "") + code) if re.fullmatch(r"[0-9]{6}", code) else None
+            leader_code = ("sh" + code if exchange == "1" else symbol(code)) if re.fullmatch(r"[0-9]{6}", code) else None
             out.append({"code": row["f12"], "name": row.get("f14"), "pct": number(row.get(change)), "pct_today": number(row.get("f3")),
                         "main_net": value, "main_pct": number(row.get(ratio)), "amount": number(row.get("f6")),
                         "net_1": number(row.get("f62")), "net_5": number(row.get("f164")), "net_10": number(row.get("f174")),

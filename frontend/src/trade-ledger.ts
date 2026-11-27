@@ -15,8 +15,8 @@ export function summarize(fills:Fill[]){
       shares+=fill.quantity;
       basis+=gross+fill.fee;
     }else{
-      const consumed=basis*fill.quantity/shares;
-      shares-=fill.quantity;
+      const consumed=shares>0?basis*Math.min(fill.quantity,shares)/shares:0;
+      shares=Math.max(0,shares-fill.quantity);
       basis=shares?basis-consumed:0;
       realized+=gross-fill.fee-consumed;
     }

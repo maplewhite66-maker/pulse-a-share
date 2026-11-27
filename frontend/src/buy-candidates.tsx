@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
 import {externalUrl,fmt,money,percent,timeText,tone,useFeed,type Clock,type Mode,type Num,type Part} from './data';
-import {AuctionWatch} from './live-strategy';
+import {AuctionWatch} from './auction-watch';
 import {ResearchSource} from './research';
 import type {Tracked} from './tracking';
 
@@ -75,7 +75,7 @@ export function BuyCandidates({mode,clock,visible,revision,watch,tracked,openCha
     </div>:<>
     <div className="ideas-rule">{desc.rule} 排除 ST 和退市整理，每次最多用最新报价复核 32 只。</div>
     {data?.pool_source&&<div className="source">
-      <span>初筛 {data.pool_url?<a href={externalUrl(data.pool_url)} target="_blank" rel="noreferrer">{data.pool_source} ↗</a>:data.pool_source}</span>
+      <span>初筛 {externalUrl(data.pool_url)?<a href={externalUrl(data.pool_url)} target="_blank" rel="noreferrer">{data.pool_source} ↗</a>:data.pool_source}</span>
       <span>行情 {timeText(data.pool_time)}</span>{data.pool_note&&<span>{data.pool_note}</span>}
     </div>}
     <div className="screen-summary" aria-live="polite"><strong>{historical?'当日历史记录':data?.items.length?`当前候选 ${data.items.length} 只`:messages[data?.status??'loading']}</strong>

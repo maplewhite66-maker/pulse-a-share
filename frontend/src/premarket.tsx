@@ -22,13 +22,16 @@ export function Premarket({revision,openChart}:{revision:number;openChart:(code:
   const status=useFeed<Status>('/api/reports/status','live',30_000,revision);
   const report=feed?.data;
   const schedule=status?.data;
-  const renderWorld=(rows:WorldQuote[])=><div className="report-world-grid">{rows.map(q=><article key={q.symbol} className="report-world">
-    <div><a href={externalUrl(q.url)} target="_blank" rel="noreferrer">{q.name} ↗</a><span className={'market-state '+q.status}>{states[q.status]??q.status}</span></div>
-    <div><strong>{fmt(q.price)}</strong><small>{q.unit}</small><b className={tone(q.pct)}>{percent(q.pct)}</b></div>
+  const renderWorld=(rows:WorldQuote[])=><div className="report-world-grid">{rows.map(q=>{
+    const href=externalUrl(q.url);
+    return <article key={q.symbol} className="report-world">
+    <div>{href?<a href={href} target="_blank" rel="noreferrer">{q.name} ↗</a>:<span>{q.name}</span>}<span className={'market-state '+q.status}>{states[q.status]??q.status}</span></div>
+    <div><strong>{fmt(q.price,q.symbol==='CNH=X'?4:2)}</strong><small>{q.unit}</small><b className={tone(q.pct)}>{percent(q.pct)}</b></div>
     <small>{q.market_time?timeText(q.market_time):q.error??'等待来源返回'}</small>
     {q.close_date&&<small>已收盘 {q.close_date} · <b className={tone(q.close_pct)}>{percent(q.close_pct)}</b></small>}
     {q.delay_minutes!=null&&<small>源端标注延迟 {q.delay_minutes} 分钟</small>}
-  </article>)}</div>;
+  </article>;
+  })}</div>;
   return <section className="research panel premarket" id="premarket">
     <header className="research-head report-hero"><div><div className="kicker">PULSE / MORNING BRIEF</div>
       <h2>开盘之前，先看全局。</h2><p>隔夜市场 · 国际事件 · 行业线索 · A股观察池</p>
@@ -53,13 +56,19 @@ export function Premarket({revision,openChart}:{revision:number;openChart:(code:
       <section><h3><em>01</em> 隔夜美股 <span>收盘日期单独核对</span></h3>{renderWorld(report.global.rows.filter(q=>q.group==='us'))}</section>
       <section><h3><em>02</em> 全球期货、CFD与宏观 <span>CFD独立标注 · 可能有延迟</span></h3>{renderWorld(report.global.rows.filter(q=>q.group!=='us'))}</section>
       <section><h3><em>03</em> 国际新闻与事件</h3><div className="report-news">
-        {(report.news.data?.items??[]).map(item=><article key={item.id}><time>{timeText(item.time)}</time><a href={externalUrl(item.url)} target="_blank" rel="noreferrer">{item.title} ↗</a></article>)}
+        {(report.news.data?.items??[]).map(item=>{
+          const href=externalUrl(item.url);
+          return <article key={item.id}><time>{timeText(item.time)}</time>{href?<a href={href} target="_blank" rel="noreferrer">{item.title} ↗</a>:<span>{item.title}</span>}</article>;
+        })}
         {report.news.status!=='available'&&<p className="report-warning">新闻{states[report.news.status]}：{report.news.error??'请等待来源恢复'}</p>}
       </div><p className="report-note">来源：{report.news.source??'暂未取回'}；最近最多400条全球快讯中的国际与行业关键词匹配。{report.news.data&&!report.news.data.complete_window?'未完整覆盖隔夜窗口。':''}</p></section>
-      <section><h3><em>04</em> 行业影响 <span>规则推断</span></h3><div className="report-impact-grid">{report.impacts.map(item=><article key={item.theme}>
+      <section><h3><em>04</em> 行业影响 <span>规则推断</span></h3><div className="report-impact-grid">{report.impacts.map(item=>{
+        const href=externalUrl(item.source_url);
+        return <article key={item.theme}>
         <div><h4>{item.theme}</h4><span className="badge">{item.direction}</span></div><p>{item.sectors}</p>
-        <small>{item.source_url?<a href={externalUrl(item.source_url)} target="_blank" rel="noreferrer">{item.evidence} ↗</a>:item.evidence}</small><p className="report-condition">{item.trigger}</p>
-      </article>)}</div></section>
+        <small>{href?<a href={href} target="_blank" rel="noreferrer">{item.evidence} ↗</a>:item.evidence}</small><p className="report-condition">{item.trigger}</p>
+      </article>;
+      })}</div></section>
       <section><h3><em>05</em> A股机会观察池 <span>{report.candidates.length} 只通过</span></h3><p className="report-note">{report.selection}</p>
         <div className="report-picks">{report.candidates.map(p=><article key={p.code}>
           <div className="report-pick-head"><div><button onClick={()=>openChart(p.code)}>{p.name} ↗</button><small>{p.code.toUpperCase()} · {p.sector}</small></div><div><strong>{fmt(p.price)}</strong><b className={tone(p.pct)}>{percent(p.pct)}</b></div></div>

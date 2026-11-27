@@ -32,3 +32,11 @@ test('daily review rejects invalid dates and values',()=>{
   assert.equal(parseTradeReview(JSON.stringify(['2026-11-12',row]),'2026-11-11'),null);
   assert.equal(parseTradeReview(JSON.stringify(['2026-11-11',[...row.slice(0,3),-500]]),'2026-11-11'),null);
 });
+
+test('summarize guards against unbalanced sells without producing NaN',()=>{
+  const result=summarize([{side:'sell',price:10,quantity:100,fee:5,day:'2026-11-11'}]);
+  assert.equal(result.shares,0);
+  assert.equal(result.basis,0);
+  assert.equal(result.average,null);
+  assert.ok(Number.isFinite(result.realized));
+});

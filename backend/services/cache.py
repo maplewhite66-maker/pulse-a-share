@@ -11,13 +11,16 @@ class Cache:
     def __init__(self, path):
         self.db = sqlite3.connect(path, timeout=15)
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA busy_timeout=15000")
         self.db.execute("CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, payload TEXT, saved TEXT)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_saved ON snapshots(saved DESC)")
         self.db.execute("CREATE TABLE IF NOT EXISTS history (key TEXT, at TEXT, payload TEXT, PRIMARY KEY (key, at))")
         self.db.commit()
         self.entries = {}
         self.errors = {}
         self.tasks = {}
+        self._prefix_keys: dict[str, set[str]] = {}
 
     def lookup(self, key):
         if key not in self.entries:
@@ -78,11 +81,50 @@ class Cache:
                 "error": error, "is_stale": True, "cached": False, "schema_version": "1.0", "mode": key.split(":", 1)[0]}
 
     def record(self, key, stamp, payload, keep=360, *, replace=False):
+        self.record_many(((key, stamp, payload, keep),), replace=replace)
+
+    def record_many(self, entries, *, replace=False):
+        if not entries:
+            return
+        verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+        trimmed: dict[str, int] = {}
         with self.db:
-            self.db.execute(("INSERT OR REPLACE" if replace else "INSERT OR IGNORE") + " INTO history VALUES (?, ?, ?)",
-                            (key, stamp, json.dumps(payload, ensure_ascii=False, allow_nan=False)))
-            self.db.execute("DELETE FROM history WHERE key = ? AND at IN "
-                            "(SELECT at FROM history WHERE key = ? ORDER BY at DESC LIMIT -1 OFFSET ?)", (key, key, keep))
+            for key, stamp, payload, keep in entries:
+                self.db.execute(verb + " INTO history VALUES (?, ?, ?)",
+                                (key, stamp, json.dumps(payload, ensure_ascii=False, allow_nan=False)))
+                trimmed[key] = min(trimmed.get(key, keep), keep)
+            for key, keep in trimmed.items():
+                self.db.execute("DELETE FROM history WHERE key = ? AND at IN "
+                                "(SELECT at FROM history WHERE key = ? ORDER BY at DESC LIMIT -1 OFFSET ?)", (key, key, keep))
+
+    def prune_prefix(self, prefix, max_keys, *, exclude=()):
+        """Keep at most max_keys distinct keys under a dynamic prefix to bound volume usage."""
+        pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        excluded = set(exclude)
+        rows = self.db.execute(
+            "SELECT key FROM history WHERE key LIKE ? ESCAPE '\\' GROUP BY key ORDER BY MAX(at) DESC",
+            (pattern,),
+        ).fetchall()
+        dynamic_keys = [key for (key,) in rows if key not in excluded]
+        stale_keys = dynamic_keys[max_keys:]
+        if stale_keys:
+            with self.db:
+                self.db.executemany("DELETE FROM history WHERE key = ?", ((k,) for k in stale_keys))
+        self._prefix_keys[prefix] = set(dynamic_keys[:max_keys])
+        return len(stale_keys)
+
+    def track_prefix(self, prefix, key, max_keys, *, exclude=()):
+        """Lazily prune a dynamic key namespace only when a new key pushes it over capacity."""
+        if key in exclude:
+            return
+        known = self._prefix_keys.get(prefix)
+        if known is None:
+            self.prune_prefix(prefix, max_keys, exclude=exclude)
+            return
+        if key not in known:
+            known.add(key)
+            if len(known) > max_keys:
+                self.prune_prefix(prefix, max_keys, exclude=exclude)
 
     def history(self, key, limit=120):
         return [(at, json.loads(data)) for at, data in self.db.execute(

@@ -134,6 +134,11 @@ class HourlyScanner:
                 logging.getLogger("pulse").exception("小时筛选失败")
             await asyncio.sleep(15)
 
+    def has_slot(self, slot_key):
+        return self.market.cache.db.execute(
+            "SELECT 1 FROM history WHERE key = ? AND at = ? LIMIT 1", (KEY, slot_key)
+        ).fetchone() is not None
+
     async def tick(self, current):
         slot = due(current)
         if not slot:
@@ -141,7 +146,7 @@ class HourlyScanner:
         day = current.date().isoformat()
         stamp = current.replace(hour=int(slot[:2]), minute=int(slot[3:]), second=0, microsecond=0)
         key = stamp.isoformat()
-        if any(row["slot"] == key for row in self.history()):
+        if self.has_slot(key):
             return
         clock = await self.market.clock("live")
         phases = {"10:30": "morning", "11:30": "lunch", "14:00": "afternoon", REVIEW: "closed"}
@@ -187,13 +192,22 @@ class HourlyScanner:
         counters = Counter()
         items = []
         checks = []
+        valid_candidates = []
         for row in candidates:
             quote = quotes.get(row["code"])
             if (not quote or quote["is_stale"] or not allowed_stock(quote)
                     or not fresh(quote["market_time"], clock["time"], 180)):
                 counters["quote_missing"] += 1
                 continue
-            history = await self.market.get("live", "hourly_bars", 45, row["code"])
+            valid_candidates.append((row, quote))
+        histories = {}
+        for offset in range(0, len(valid_candidates), 4):
+            batch = valid_candidates[offset:offset+4]
+            fetched = await asyncio.gather(*(self.market.get("live", "hourly_bars", 45, row["code"]) for row, _ in batch))
+            for (row, _), history in zip(batch, fetched):
+                histories[row["code"]] = history
+        for row, quote in valid_candidates:
+            history = histories[row["code"]]
             if history["is_stale"] or not history["data"]:
                 counters["bars_missing"] += 1
                 continue

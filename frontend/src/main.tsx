@@ -1,12 +1,12 @@
-import {lazy,Suspense,useCallback,useEffect,useRef,useState,type ReactNode,type SetStateAction} from 'react';
+import {Component,lazy,Suspense,useCallback,useEffect,useRef,useState,type ReactNode,type SetStateAction} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Screener,Tracking} from './research';
-import {BuyCandidates} from './buy-candidates';
 import {newTrack,TRACK_LIMIT,type Tracked} from './tracking';
 import {externalUrl,csv,fmt,money,percent,signed,ticker,timeText,tone,latestPacket,useFeed,useSaved,useStream,
   type Alert,type Bars,type Clock,type Flow,type Mode,type Mood,type News,type Packet,type Quote,type Ranking,type RoleData,type Score,type Sector,type Tail} from './data';
 import './style.css';
 
+const BuyCandidates=lazy(()=>import('./buy-candidates').then(module=>({default:module.BuyCandidates})));
 const LiveStrategy=lazy(()=>import('./live-strategy').then(module=>({default:module.LiveStrategy})));
 const Premarket=lazy(()=>import('./premarket').then(module=>({default:module.Premarket})));
 const NextSessionWatch=lazy(()=>import('./next-session-watch').then(module=>({default:module.NextSessionWatch})));
@@ -30,6 +30,29 @@ const researchPages=['tracking','screen','ideas','tomorrow','plan','hourly','pap
 type ResearchPage=typeof researchPages[number];
 function researchPage(id:string){return researchPages.find(page=>page===id.split('?',1)[0])??null}
 
+const isMode=(v:unknown):v is Mode=>v==='live'||v==='demo';
+const isStringList=(v:unknown):v is string[]=>Array.isArray(v)&&v.every(x=>typeof x==='string');
+const isTrackingMap=(v:unknown):v is Record<Mode,Tracked[]>=>
+  typeof v==='object'&&v!==null&&Array.isArray((v as Record<string,unknown>).live)&&Array.isArray((v as Record<string,unknown>).demo);
+const isSettings=(v:unknown):v is Settings=>
+  typeof v==='object'&&v!==null&&Array.isArray((v as Settings).hidden)&&
+  ((v as Settings).width==='standard'||(v as Settings).width==='wide')&&
+  typeof (v as Settings).sectorFirst==='boolean'&&typeof (v as Settings).newsFirst==='boolean';
+const isThresholds=(v:unknown):v is typeof defaultThresholds=>
+  typeof v==='object'&&v!==null&&(['pct','turnover','rapid','volume'] as const).every(k=>typeof (v as Record<string,unknown>)[k]==='number'&&Number.isFinite((v as Record<string,number>)[k]));
+const isClientId=(v:unknown):v is string=>typeof v==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(v);
+
+class ErrorBoundary extends Component<{children:ReactNode},{error:Error|null}>{
+  state:{error:Error|null}={error:null};
+  static getDerivedStateFromError(error:Error){return {error}}
+  render(){
+    if(!this.state.error)return this.props.children;
+    return <div className="content"><section className="panel"><header className="panel-head"><div><div className="kicker">PULSE TERMINAL</div><h2>页面渲染异常</h2></div></header>
+      <div className="panel-pad"><p className="muted">{this.state.error.message||'发生未预期错误，请刷新页面重试。'}</p>
+        <div className="button-row" style={{marginTop:12}}><button className="btn" onClick={()=>location.reload()}>刷新页面</button></div></div></section></div>;
+  }
+}
+
 function Glyph({name,size=16}:{name:string;size?:number}){
   const path:Record<string,string>={pulse:'M2 12h5l2.8-6 4 12 2.5-6H22',grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
     layers:'M12 3 3 8l9 5 9-5-9-5ZM3 12l9 5 9-5M3 16l9 5 9-5',star:'m12 3 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6L3.3 9.4l6-.9L12 3Z',
@@ -50,8 +73,9 @@ function Tabs({items,value,onChange,label}:{items:string[][];value:string;onChan
 function Empty({text='未接入或暂无数据'}:{text?:string}){return <div className="empty">{text}</div>}
 function Source({p}:{p:Partial<Packet<unknown>>|null}){
   if(!p)return <div className="source">等待读取数据</div>;
+  const href=externalUrl(p.source_url);
   return <div className={'source'+(p.error?' bad':'')}>
-    <span>{p.source_url&&p.source?<a href={externalUrl(p.source_url)} target="_blank" rel="noreferrer">{p.source} ↗</a>:p.source||'未接入'}</span>
+    <span>{href&&p.source?<a href={href} target="_blank" rel="noreferrer">{p.source} ↗</a>:p.source||'未接入'}</span>
     {p.market_time&&<span>行情 {timeText(p.market_time)}</span>}
     {p.fetched_at&&<span>采集 {timeText(p.fetched_at)}</span>}
     {p.is_stale&&p.data!=null&&<b>缓存或时间滞后</b>}{p.error&&<b>{p.error}</b>}
@@ -95,21 +119,24 @@ function QuoteClock({sample,cadence,stale}:{sample?:string|null;cadence:number;s
     <small title="本地采集时间与交易所行情时间分开显示" className={stale?'quote-delayed':''}>{age===null?'等待报价':stale?'报价滞后':`采集 ${age} 秒前`} · {cadence} 秒周期</small></div>;
 }
 function App(){
-  const [mode,setMode]=useSaved<Mode>('mode-v3','live');
+  const [mode,setMode]=useSaved<Mode>('mode-v3','live',isMode);
   const config=useFeed<{allow_demo:boolean;cloud:boolean}>('/api/config','live',0,0);
   const canDemo=config?.data?.allow_demo??false;
   useEffect(()=>{if(config?.data&&!config.data.allow_demo&&mode!=='live')setMode('live')},[config,mode,setMode]);
-  const [watch,setWatch]=useSaved<string[]>('watch',seed);
-  const [tracking,setTracking]=useSaved<Record<Mode,Tracked[]>>('tracked',{demo:[],live:[]});
+  const [watch,setWatch]=useSaved<string[]>('watch',seed,isStringList);
+  const [tracking,setTracking]=useSaved<Record<Mode,Tracked[]>>('tracked',{demo:[],live:[]},isTrackingMap);
   const [research,setResearch]=useState<ResearchPage|null>(()=>researchPage(location.hash.slice(1)));
   const [draftPrice,setDraftPrice]=useState<number>();
   useEffect(()=>{
-    function openReview(){
-      if(!location.hash.startsWith('#plan?review='))return;
-      setActiveNav('plan');setResearch('plan');setDraftPrice(undefined);
+    function syncHash(){
+      const hash=location.hash.slice(1);
+      const page=researchPage(hash);
+      setResearch(page);
+      setActiveNav(page??(hash||'top'));
+      setDraftPrice(undefined);
     }
-    window.addEventListener('hashchange',openReview);
-    return ()=>window.removeEventListener('hashchange',openReview);
+    window.addEventListener('hashchange',syncHash);
+    return ()=>window.removeEventListener('hashchange',syncHash);
   },[]);
   const [screenBoard,setScreenBoard]=useState<{code:string;name:string;visit:number}|null>(null);
   const [trackFocus,setTrackFocus]=useState<{code:string;visit:number}|null>(null);
@@ -120,11 +147,11 @@ function App(){
       return next===store[mode]?store:{...store,[mode]:next};
     });
   },[mode,setTracking]);
-  const [layout,setLayout]=useSaved<Settings>('layout',defaultLayout);
-  const [thresholds,setThresholds]=useSaved('thresholds',defaultThresholds);
-  const [readNews,setReadNews]=useSaved<string[]>('newsRead',[]);
+  const [layout,setLayout]=useSaved<Settings>('layout',defaultLayout,isSettings);
+  const [thresholds,setThresholds]=useSaved('thresholds',defaultThresholds,isThresholds);
+  const [readNews,setReadNews]=useSaved<string[]>('newsRead',[],isStringList);
   const [newsTab,setNewsTab]=useState('news');
-  const [client]=useSaved('client',globalThis.crypto?.randomUUID?.()||'client-'+Math.random().toString(36).slice(2));
+  const [client]=useSaved('client',()=>globalThis.crypto?.randomUUID?.()||'client-'+Math.random().toString(36).slice(2),isClientId);
   const [selected,setSelected]=useState(seed[0]), [period,setPeriod]=useState('day'), [adjust,setAdjust]=useState('qfq');
   const [view,setView]=useState<'kline'|'line'|'macd'|'rsi'>('kline');
   const [kind,setKind]=useState('industry'),[span,setSpan]=useState('today'),[order,setOrder]=useState('inflow');
@@ -134,6 +161,7 @@ function App(){
   const [revision,setRevision]=useState(0),[settings,setSettings]=useState(false),[activeNav,setActiveNav]=useState<string>(()=>researchPage(location.hash.slice(1))??'top');
   const [audio,setAudio]=useState(false),[notify,setNotify]=useState(false);
   const audioContext=useRef<AudioContext|null>(null),lastAlert=useRef<Record<string,string>>({});
+  useEffect(()=>()=>{void audioContext.current?.close();audioContext.current=null},[]);
   const fileInput=useRef<HTMLInputElement>(null);
   const codes=Array.from(new Set([selected,...watch,...tracked.map(r=>r.code)])).sort().join(',');
   const watched=watch.join(',');
@@ -142,9 +170,8 @@ function App(){
   const clock=stream.clock??health?.data;
   const cadence=clock?.quote_interval_s??(mode==='demo'?5:8);
   const quoteInterval=cadence*1000;
-  const manual=revision>0?'&refresh=1':'';
-  const indexFeed=useFeed<Quote[]>(!stream.online?(revision>0?'/api/market/indices?refresh=1':'/api/market/indices'):null,mode,quoteInterval,revision);
-  const quoteFeed=useFeed<Quote[]>(!stream.online?'/api/stocks/quotes?codes='+codes+manual:null,mode,quoteInterval,revision);
+  const indexFeed=useFeed<Quote[]>(!stream.online?'/api/market/indices':null,mode,quoteInterval,revision,undefined,{refreshOnRevision:true});
+  const quoteFeed=useFeed<Quote[]>(!stream.online?'/api/stocks/quotes?codes='+codes:null,mode,quoteInterval,revision,undefined,{refreshOnRevision:true});
   const indexData=stream.online?stream.indices??null:latestPacket(stream.indices,indexFeed);
   const quotes=stream.online?stream.quotes??null:latestPacket(stream.quotes,quoteFeed);
   const quoteByCode=new Map(quotes?.data?.map(q=>[q.code,q]));
@@ -163,8 +190,10 @@ function App(){
   const tail=useFeed<Tail>(inOverview&&showPanel('tail')?'/api/tail?codes='+watched:null,mode,clock?.tail?15_000:90_000,revision);
   const news=useFeed<News[]>(inOverview&&showPanel('news')?(newsTab==='news'?'/api/news':qpath+'/announcements'):null,mode,newsTab==='news'?180_000:600_000,revision);
   const rules=new URLSearchParams(Object.entries(thresholds).map(([k,v])=>[k,String(v)]));
-  const alerts=useFeed<Alert[]>('/api/alerts?codes='+watched+'&client='+client+'&kind='+kind+'&'+rules,mode,quoteInterval,revision);
+  const pollAlerts=(inOverview&&showPanel('alerts'))||audio||notify;
+  const alerts=useFeed<Alert[]>(pollAlerts?'/api/alerts?codes='+watched+'&client='+client+'&kind='+kind+'&'+rules:null,mode,quoteInterval,revision,undefined,{pauseHidden:!(audio||notify)});
   const rows=ranking?.data?.items??[];
+  const maxSectorNet=rows.length?Math.max(1,...rows.map(x=>Math.abs(x.main_net))):1;
   const bars=chart?.data?.items??[];
   const lastBar=bars.at(-1);
   const moodData=mood?.data;
@@ -271,16 +300,17 @@ function App(){
       <div className={'alert-icon '+tone(a.value)}><Glyph name="pulse"/></div><div><strong>{a.name} <span>{a.event}</span></strong><p><b className={tone(a.value)}>{signed(a.value)} {a.unit}</b> · 阈值 {fmt(a.threshold)} {a.unit}{a.previous!=null?' · 参考值 '+fmt(a.previous):''}</p>
       <small>{demo?'演示 · ':''}{timeText(a.market_time)} · {a.source}</small></div></article>):<Empty text={alerts?.error||'暂无预警，交易时段将扫描自选报价'}/>}</div>
   </Panel>;
+  const markNewsRead=(id:string)=>setReadNews(old=>Array.from(new Set([...old,id])).slice(-200));
   const newsPanel=<Panel id="news" kicker="MARKET WIRE" title="快讯与公告" actions={<Tabs label="资讯类型" items={[['news','快讯'],['announcements','公告']]} value={newsTab} onChange={setNewsTab}/>}>
     <div className="news-list">{(news?.data??[]).slice(0,12).map(n=>{
-      const id=mode+':'+n.id,read=readNews.includes(id);
-      return <article className={read?'is-read':''} key={n.id}><small>{timeText(n.time)}</small><p>{n.url?<a href={externalUrl(n.url)} target="_blank" rel="noreferrer" onClick={()=>setReadNews([...new Set([...readNews,id])].slice(-200))}>{n.title} ↗</a>:n.title}</p>
-        <button className="plain" disabled={read} onClick={()=>setReadNews([...readNews,id].slice(-200))}>{read?'已读':'标为已读'}</button></article>
+      const id=mode+':'+n.id,read=readNews.includes(id),href=externalUrl(n.url);
+      return <article className={read?'is-read':''} key={n.id}><small>{timeText(n.time)}</small><p>{href?<a href={href} target="_blank" rel="noreferrer" onClick={()=>markNewsRead(id)}>{n.title} ↗</a>:n.title}</p>
+        <button className="plain" disabled={read} onClick={()=>markNewsRead(id)}>{read?'已读':'标为已读'}</button></article>
     })}{!news?.data?.length&&<Empty text={news?.error||'等待读取快讯'}/>}</div><Source p={news}/>
   </Panel>;
   return <div className="shell" id="top">
     <aside className="rail"><button className="logo" aria-label="回到总览" onClick={()=>navigate('top')}><Glyph name="pulse" size={27}/></button>
-      <nav>{[['top','grid','总览'],['premarket','globe','盘前报告'],['watch','star','自选'],['sectors','layers','板块'],['alerts','bell','预警'],['monitor','clock','全天策略'],['tracking','target','追踪'],['plan','layers','交易复盘'],['screen','filter','选股'],['hourly','clock','超短线'],['paper','pulse','模拟交易'],['ideas','pulse','开收盘'],['global','globe','全球行情'],['tomorrow','star','明日关注'],['price','pulse','走势'],['tail','clock','尾盘']].filter(([id])=>canDemo||id!=='paper').map(([id,icon,text])=><button key={id} className={id===activeNav?'active':''} onClick={()=>navigate(id)}><Glyph name={icon} size={18}/><small>{text}</small></button>)}</nav>
+      <nav>{[['top','grid','总览'],['premarket','globe','盘前报告'],['watch','star','自选'],['sectors','layers','板块'],['alerts','bell','预警'],['monitor','clock','全天策略'],['tracking','target','追踪'],['plan','layers','交易复盘'],['screen','filter','选股'],['hourly','clock','超短线'],['paper','pulse','模拟交易'],['ideas','pulse','开收盘'],['global','globe','全球行情'],['tomorrow','star','明日关注'],['price','pulse','走势'],['tail','clock','尾盘']].filter(([id])=>canDemo||id!=='paper').map(([id,icon,text])=><button key={id} className={id===activeNav?'active':''} aria-current={id===activeNav?'page':undefined} onClick={()=>navigate(id)}><Glyph name={icon} size={18}/><small>{text}</small></button>)}</nav>
       <span className="rail-version">PULSE 3.1</span></aside>
     <main className="workspace">
       <header className="top"><div className="brand"><div className="kicker"><span className="tag-line"/> PULSE <span className="sep">/</span> MARKET TERMINAL</div><h1>A 股智能盯盘台</h1></div>
@@ -304,9 +334,9 @@ function App(){
           visible={research==='tracking'} add={addTrack} openChart={openChart} focus={trackFocus}/>
         <Screener mode={mode} watch={watch} tracked={tracked} board={screenBoard} visible={research==='screen'}
           revision={revision} openChart={openChart} addWatch={addWatch} addTrack={addTrack}/>
-        <BuyCandidates mode={mode} clock={clock} visible={research==='ideas'} revision={revision}
-          watch={watch} tracked={tracked} openChart={openChart} addWatch={addWatch} addTrack={addTrack}/>
         <Suspense fallback={<div className="panel"><Empty text="正在加载工作台…"/></div>}>
+        {research==='ideas'&&<BuyCandidates mode={mode} clock={clock} visible revision={revision}
+          watch={watch} tracked={tracked} openChart={openChart} addWatch={addWatch} addTrack={addTrack}/>}
         {research==='monitor'&&<LiveStrategy revision={revision} openChart={openChart}
           openFlow={code=>{setMode('live');openChart(code);setFlowSpan('minute');setDetail('flow')}} onIdeas={()=>navigate('ideas')}/>}
         {research==='premarket'&&<Premarket revision={revision} openChart={openChart}/>}
@@ -327,7 +357,7 @@ function App(){
           return <button key={code} className={'index-card '+(selected===code?'selected':'')} onClick={()=>choose(code)}>
             <div className="index-label"><span>{name}</span><small>0{i+1}</small></div><strong className={style}>{fmt(q?.price)}</strong>
             <div className="index-bottom"><b className={style}>{percent(q?.pct)}</b><span>{money(q?.amount)}</span></div>
-            <div className="index-foot">{q?.market_time?timeText(q.market_time).slice(11):'未提供时间'}{q?.is_stale?' · 滞后':''}</div>
+            <div className="index-foot">{q?.market_time?(q.market_time.length>10?timeText(q.market_time).slice(11):q.market_time):'未提供时间'}{q?.is_stale?' · 滞后':''}</div>
           </button>
         })}</div>
         <Source p={indexData}/>
@@ -370,7 +400,7 @@ function App(){
           {show('sectors')&&<Panel id="sectors" className="sector-panel" kicker="CAPITAL ROTATION" title={<>板块资金 <small>TOP 20</small></>} actions={<Tabs label="板块视图" value={sectorView} onChange={setSectorView} items={[[ 'table','榜单'],['heat','热力图']]}/>}>
             <div className="sector-controls"><Tabs label="板块类别" items={kinds} value={kind} onChange={v=>{setKind(v);setBoard(null)}}/><Tabs label="资金周期" items={spans} value={span} onChange={v=>{setSpan(v);setBoard(null)}}/>
               <Tabs label="资金方向" items={[[ 'inflow','净流入'],['outflow','净流出']]} value={order} onChange={v=>{setOrder(v);setBoard(null)}}/></div>
-            {rows.length?(sectorView==='heat'?<div className="heatmap">{rows.map(s=><button key={s.code} style={{background:s.main_net>0?'#b74252':'#187768',opacity:.46+Math.min(.54,Math.abs(s.main_net)/(Math.max(...rows.map(x=>Math.abs(x.main_net)))||1)*.54)}} className={board===s.code?'picked':''} onClick={()=>chooseSector(s.code)}><strong>{s.name}</strong><small>{percent(s.pct)}</small><b>{money(s.main_net,true)}</b></button>)}</div>:
+            {rows.length?(sectorView==='heat'?<div className="heatmap">{rows.map(s=><button key={s.code} style={{background:s.main_net>0?'#b74252':'#187768',opacity:.46+Math.min(.54,Math.abs(s.main_net)/maxSectorNet*.54)}} className={board===s.code?'picked':''} onClick={()=>chooseSector(s.code)}><strong>{s.name}</strong><small>{percent(s.pct)}</small><b>{money(s.main_net,true)}</b></button>)}</div>:
               <div className="table-wrap sector-table"><table><thead><tr><th>排名 / 板块</th><th>涨跌幅</th><th>主力净额</th><th>成交额</th><th>领涨股</th><th>热度</th></tr></thead><tbody>{rows.map(s=><tr key={s.code} className={board===s.code?'picked':''}>
                 <td><button className="plain row-link" onClick={()=>chooseSector(s.code)}><span className="rank">{String(s.rank).padStart(2,'0')}</span>{s.name}<small className={tone(s.rank_delta)}>{s.rank_delta?signed(s.rank_delta,0):''}</small></button></td>
                 <td className={tone(s.pct)}>{percent(s.pct)}</td><td className={tone(s.main_net)}>{money(s.main_net,true)}</td><td>{money(s.amount)}</td><td>{s.leader||'—'}</td><td>{fmt(s.heat.score,0)}</td></tr>)}</tbody></table></div>):
@@ -411,4 +441,4 @@ function BoardDetail({sector,role,flow,select,close,openScreen}:{sector:Sector|u
   </div>;
 }
 
-createRoot(document.getElementById('root')!).render(<App/>);
+createRoot(document.getElementById('root')!).render(<ErrorBoundary><App/></ErrorBoundary>);

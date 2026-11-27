@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
@@ -69,11 +70,14 @@ class Market:
         self.aux_cursor += 1
 
         async def scan():
-            jobs = [self.get(mode, "kline", 300, code, "day", "qfq", 120),
-                    self.get(mode, "stock_flow", 90, code, "minute")]
-            if clock["tail"]:
-                jobs.append(self.sectors(mode, "industry", "today", "inflow"))
-            await asyncio.gather(*jobs)
+            try:
+                jobs = [self.get(mode, "kline", 300, code, "day", "qfq", 120),
+                        self.get(mode, "stock_flow", 90, code, "minute")]
+                if clock["tail"]:
+                    jobs.append(self.sectors(mode, "industry", "today", "inflow"))
+                await asyncio.gather(*jobs)
+            except Exception:
+                logging.getLogger("pulse").exception("后台观察预热失败: %s", code)
 
         self.aux_task = asyncio.create_task(scan())
 
@@ -121,21 +125,29 @@ class Market:
         if payload["data"] is None:
             return payload
         rows = []
+        history_entries = []
         t = datetime.fromisoformat(clock["time"])
         for raw in payload["data"]:
             row = raw.copy()
             stamp = row["market_time"]
             stale = payload["is_stale"] or row.get("is_stale", False) or row["inactive"] or stamp is None or (
                 clock["latest_day"] is not None and stamp[:10] < clock["latest_day"])
-            if stamp and clock["active"] and mode == "live":
-                age = (t-datetime.fromisoformat(stamp)).total_seconds()
-                stale = stale or not -120 <= age <= 120
-            if stamp and mode == "live" and (datetime.fromisoformat(stamp)-t).total_seconds() > 120:
-                stale = True
+            if stamp and mode == "live":
+                age = (t - datetime.fromisoformat(stamp)).total_seconds()
+                if clock["active"]:
+                    stale = stale or not -120 <= age <= 120
+                elif age < -120:
+                    stale = True
             row["is_stale"] = stale
             if stamp and not stale and not payload["cached"] and clock["active"] and row["code"] not in live.INDICES:
-                self.cache.record(f'{mode}:quote:{row["code"]}', stamp, row, keep=300)
+                compact = {k: v for k, v in row.items() if k != "book"}
+                history_entries.append((f'{mode}:quote:{row["code"]}', stamp, compact, 300))
             rows.append(row)
+        if history_entries:
+            self.cache.record_many(history_entries)
+            prefix = f"{mode}:quote:"
+            for hkey, _, _, _ in history_entries:
+                self.cache.track_prefix(prefix, hkey, 400)
         return {**payload, "data":rows, "is_stale":payload["is_stale"] or all(r["is_stale"] for r in rows)}
 
     async def bars(self, mode, code, period, adjust, count):
@@ -162,7 +174,7 @@ class Market:
         ranked = [r for r in payload["data"]["items"] if r["main_net"] > 0] if order=="inflow" else [
             r for r in payload["data"]["items"] if r["main_net"] < 0]
         ranked = ranked[:20]
-        hist = self.cache.history(key, 120)
+        hist = self.cache.history(key, 5)
         previous = next((r for t, r in hist if t < payload["fetched_at"] and t[:10] == payload["fetched_at"][:10]), [])
         by_code = {r["code"]:r for r in previous}
         rows = []
@@ -237,7 +249,7 @@ class Market:
                 ranking = archived[0][1]["ranking"]
                 history = {**self.local(mode, ranking, ranking["source"]),
                            "source_url":ranking["source_url"], "market_time":ranking["at"]}
-            if history and history["data"]["items"]:
+            if history and history.get("data") and history["data"].get("items"):
                 return {**history,"is_stale":True,"data":{**history["data"],"status":"history"}}
             status = "calendar" if clock["phase"] == "unknown" else "closed"
             return self.local(mode,{**base,"status":status},"Pulse 买入候选")
@@ -353,6 +365,8 @@ class Market:
             if len(series)<2:
                 continue
             start, latest = series[0][1], series[-1][1]
+            if not start.get("price") or start["price"] <= 0:
+                continue
             move = round((latest["price"]/start["price"]-1)*100, 2)
             amount = latest["amount"]-start["amount"] if None not in (start["amount"],latest["amount"]) else None
             samples.append({"code":code, "name":latest["name"], "move":move, "amount":amount, "pct":latest["pct"],
@@ -380,31 +394,55 @@ class Market:
                               if stamp[:10]==day and (mode=="demo" or "14:45"<=stamp[11:16]<="15:00")]))
 
     async def alerts(self, mode, codes, client, pct, turnover, rapid, volume, kind):
-        current = await self.quotes(mode, codes)
         clock = await self.clock(mode)
+        current = await self.quotes(mode, codes, clock)
         alerts_key = f"{mode}:alerts:{client}"
+        recent = self.cache.history(alerts_key, 300)
+        last_by_event: dict[tuple[str, str], datetime] = {}
+        for _, item in recent:
+            pair = (item["code"], item["event"])
+            if pair not in last_by_event:
+                try:
+                    last_by_event[pair] = datetime.fromisoformat(item["market_time"])
+                except (KeyError, TypeError, ValueError):
+                    pass
+        pending_records = []
+        seq = 0
 
         def emit(code, name, event, value, threshold, unit, stamp, source, source_url, prior):
-            previous = next((x for _,x in self.cache.history(alerts_key,300) if x["code"]==code and x["event"]==event), None)
-            if previous and (datetime.fromisoformat(stamp)-datetime.fromisoformat(previous["market_time"])).total_seconds()<300:
+            nonlocal seq
+            try:
+                stamp_dt = datetime.fromisoformat(stamp)
+            except (TypeError, ValueError):
                 return
-            at = now().isoformat()
-            self.cache.record(alerts_key, at, {"id":at, "code":code, "name":name, "event":event, "value":value,
-                "threshold":threshold, "unit":unit, "market_time":stamp,"source":source,"source_url":source_url,
-                "previous":prior, "mode":mode}, keep=300)
+            pair = (code, event)
+            previous_dt = last_by_event.get(pair)
+            if previous_dt is not None and (stamp_dt - previous_dt).total_seconds() < 300:
+                return
+            last_by_event[pair] = stamp_dt
+            seq += 1
+            at = f"{now().isoformat()}#{seq:04d}"
+            pending_records.append((alerts_key, at, {
+                "id": at, "code": code, "name": name, "event": event, "value": value,
+                "threshold": threshold, "unit": unit, "market_time": stamp, "source": source,
+                "source_url": source_url, "previous": prior, "mode": mode,
+            }, 300))
 
         if clock["phase"] in {"demo", "morning", "afternoon"} and not current["is_stale"]:
             self.schedule_observation(mode,codes,clock)
-            for row in current["data"] or []:
+            loop_time = asyncio.get_running_loop().time()
+            quote_rows_data = current["data"] or []
+            quotes_by_code = {q["code"]: q for q in quote_rows_data}
+            for row in quote_rows_data:
                 t = row["market_time"]
                 if row["is_stale"] or not t:
                     continue
                 code = row["code"]
                 k = f"{mode}:quote:{code}"
-                old = next((r for stamp,r in self.cache.history(k,15) if stamp < t and stamp[:10]==t[:10]), None)
+                old = next((r for stamp,r in self.cache.history(k,3) if stamp < t and stamp[:10]==t[:10]), None)
                 signals = quote_signals(old,row,pct,turnover,rapid,volume,clock["tail"])
                 daily = self.cache.lookup(f"{mode}:kline:{code}:day:qfq:120")
-                if daily and daily[0]>asyncio.get_running_loop().time() and old:
+                if daily and daily[0]>loop_time and daily[1].get("data") and old:
                     prior_bars = [r for r in daily[1]["data"]["items"] if r["t"][:10] < t[:10]][-20:]
                     high = max((r["high"] for r in prior_bars),default=None)
                     if len(prior_bars)==20 and old["price"] <= high < row["price"]:
@@ -413,7 +451,7 @@ class Market:
                     emit(code,row["name"],event,value,threshold,unit,t,current["source"],current["source_url"],
                          old["price"] if old and event in {"短时拉升","短时下挫","尾盘价格异动","突破近20日高点"} else None)
                 flow = self.cache.lookup(f"{mode}:stock_flow:{code}:minute")
-                if flow and flow[0]>asyncio.get_running_loop().time() and flow[1]["data"]:
+                if flow and flow[0]>loop_time and flow[1].get("data"):
                     series = flow[1]["data"][-4:]
                     numbers = [r.get("main_net") for r in series]
                     last = series[-1]["t"]
@@ -434,17 +472,21 @@ class Market:
                         emit(row["code"],row["name"],"板块资金排名跃升",row["rank_delta"],5,"位",ranks[0][0],"东方财富采集快照",row.get("source_url"),old["rank"])
                     if None not in (row["pct"],old["pct"]) and abs(row["pct"]-old["pct"])>=1.2:
                         emit(row["code"],row["name"],"板块涨幅突变",round(row["pct"]-old["pct"],2),1.2,"%",ranks[0][0],"东方财富采集快照",row.get("source_url"),old["pct"])
-                    leader = next((q for q in current["data"] or [] if q["code"]==row["leader_code"]),None)
+                    leader = quotes_by_code.get(row["leader_code"])
                     if leader and None not in (leader["pct"],row["pct"]) and not leader["is_stale"] and leader["pct"]-row["pct"]<=-2:
                         emit(leader["code"],leader["name"],"板块领涨标的掉队",round(leader["pct"]-row["pct"],2),2,"%",leader["market_time"],"腾讯报价与东方财富板块",live.BOARD,row["pct"])
                     cached_members = self.cache.lookup(f'{mode}:members:{row["code"]}')
-                    if cached_members and cached_members[0]>asyncio.get_running_loop().time() and row["pct"] is not None:
+                    if cached_members and cached_members[0]>loop_time and cached_members[1].get("data") and row["pct"] is not None:
                         membership = {r["code"] for r in cached_members[1]["data"]}
-                        for q in current["data"] or []:
+                        for q in quote_rows_data:
                             if q["code"] in membership and not q["is_stale"] and q["pct"] is not None and abs(q["pct"]-row["pct"])>=3:
                                 emit(q["code"],q["name"],"偏离所属板块",round(q["pct"]-row["pct"],2),3,"%",
                                      q["market_time"],"腾讯报价与东方财富板块",live.BOARD,row["pct"])
-        return self.local(mode,[r for _,r in self.cache.history(alerts_key,100)],"Pulse 预警规则")
+            if pending_records:
+                self.cache.record_many(pending_records)
+                self.cache.track_prefix(f"{mode}:alerts:", alerts_key, 128, exclude=("live:alerts:cloud-monitor",))
+                recent = self.cache.history(alerts_key, 100)
+        return self.local(mode,[r for _,r in recent[:100]],"Pulse 预警规则")
 
 
 def codes_from(value, limit=60):
@@ -502,9 +544,10 @@ def create_app(*, database=None, transport=None, access=None):
                   docs_url=None, redoc_url=None, openapi_url=None if cloud else "/openapi.json")
     api.add_middleware(CloudAccess if cloud else LocalAccess)
 
-    @api.get("/docs", include_in_schema=False)
-    async def docs():
-        return RedirectResponse("/openapi.json")
+    if not cloud:
+        @api.get("/docs", include_in_schema=False)
+        async def docs():
+            return RedirectResponse("/openapi.json")
     def svc(req):
         return req.app.state.market
 
@@ -685,6 +728,7 @@ def create_app(*, database=None, transport=None, access=None):
         await ws.accept()
         market = ws.app.state.market
         refresh = False
+        last_refresh = -10.0
         loop = asyncio.get_running_loop()
         controls = ControlRate()
         try:
@@ -724,8 +768,11 @@ def create_app(*, database=None, transport=None, access=None):
                                 codes = updated
                                 break
                         elif message.get("type") == "refresh":
-                            refresh = True
-                            break
+                            now_ts = loop.time()
+                            if now_ts - last_refresh >= 3.0:
+                                last_refresh = now_ts
+                                refresh = True
+                                break
                     except TimeoutError:
                         break
                     except (ValueError, RecursionError):

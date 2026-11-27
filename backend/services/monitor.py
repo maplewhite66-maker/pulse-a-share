@@ -56,12 +56,25 @@ def stance(rows):
     return {"label":label, "action":action, "coverage":len(valid), "index_mean_pct":round(avg,3)}
 
 
+def _compact_quotes(rows):
+    return [{k: v for k, v in row.items() if k != "book"} for row in rows]
+
+
 class IntradayMonitor:
     def __init__(self, market, enabled=False, auction_feed=None):
         self.market, self.cache = market, market.cache
         self.enabled = os.getenv("PULSE_MONITOR", "1" if enabled else "0") == "1"
         raw = os.getenv("PULSE_MONITOR_CODES", ",".join(SAMPLE))
-        self.codes = tuple(dict.fromkeys(symbol(c) for c in raw.split(",") if c.strip()))[:60]
+        parsed = []
+        for token in raw.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                parsed.append(symbol(token))
+            except ValueError:
+                logging.getLogger("pulse.monitor").warning("忽略无效监控代码: %s", token)
+        self.codes = tuple(dict.fromkeys(parsed or SAMPLE))[:60]
         self.last = None
         self.running = False
         self.next_scan = 0.0
@@ -79,9 +92,9 @@ class IntradayMonitor:
         auction = (row or {}).get("auction", {})
         feed = auction.get("feed", {}) if permission == "ready" else {}
         current = now()
-        if feed.get("status") == "verified_snapshot" and (row["phase"] != "open_auction" or
+        if feed.get("status") == "verified_snapshot" and ((row or {}).get("phase") != "open_auction" or
                 not START <= current.time() < END or
-                not all(fresh(x["market_time"], current.isoformat(), 30) for x in feed["items"])):
+                not all(fresh(x["market_time"], current.isoformat(), 30) for x in feed.get("items", ()))):
             feed = {**feed, "status": "historical_snapshot"}
         if row and "auction" in row:
             row = {**row, "auction": {**auction, "feed": feed}}
@@ -130,7 +143,7 @@ class IntradayMonitor:
         if phase == "open_auction" and self.auction_feed:
             jobs.append(self.auction_feed.snapshot(codes, current))
         packet, indices, *auction_packets = await asyncio.gather(*jobs)
-        rows = packet["data"] or []
+        rows = _compact_quotes(packet["data"] or [])
         valid = [q for q in rows if not q.get("is_stale") and fresh(q.get("market_time"),clock["time"],120)]
         base.update({"active":True,"started_at":old.get("started_at") or current.isoformat(timespec="seconds"),
             "last_scan_at":now().isoformat(timespec="seconds"),"scans":old.get("scans",0)+1,
@@ -179,6 +192,7 @@ class IntradayMonitor:
                         "heartbeat":current.isoformat(timespec="seconds"),"last_error":type(exc).__name__,
                         "stage":"数据异常，等待重试"})
                     logging.getLogger("pulse.monitor").exception("云端盯盘扫描失败")
-                await asyncio.sleep(8)
+                wait = self.next_scan - now().timestamp()
+                await asyncio.sleep(max(1.0, min(8.0, wait)) if wait > 0 else 8.0)
         finally:
             self.running = False

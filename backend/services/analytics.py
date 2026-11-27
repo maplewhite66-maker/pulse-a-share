@@ -174,7 +174,9 @@ def quote_signals(previous, current, pct, turnover, rapid, volume, is_tail):
     ratio = current.get("vol_ratio")
     if ratio is not None and ratio >= volume:
         rules.append(("量比放大", ratio, volume, "倍"))
-    if previous and 0 < elapsed_minutes(previous["market_time"], current["market_time"]) <= 3:
+    if (previous and previous.get("price") and previous["price"] > 0
+            and previous.get("market_time") and current.get("market_time")
+            and 0 < elapsed_minutes(previous["market_time"], current["market_time"]) <= 3):
         move = round((current["price"] / previous["price"] - 1)*100, 2)
         if abs(move) >= rapid:
             rules.append(("短时拉升" if move > 0 else "短时下挫", move, rapid, "%"))

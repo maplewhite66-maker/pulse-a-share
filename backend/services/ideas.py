@@ -148,7 +148,11 @@ class SessionJournal:
             return
         clock = await self.market.clock("live")
         if clock["phase"] == "closed" and clock["latest_day"] == day:
-            row = next((r for r in self.history() if r["day"] == day), {})
+            row = {}
+            for kind in WINDOWS:
+                latest = self.cache.history(f"live:session:{kind}", 1)
+                if latest and latest[0][0] == day:
+                    row[kind] = latest[0][1]
             statuses = {kind:row.get(kind, {}).get("status", "missed") for kind in WINDOWS}
             tail = (row.get("tail", {}).get("ranking") or {}).get("items", [])
             candidates = []

@@ -8,9 +8,12 @@ import os
 import re
 import zlib
 from datetime import date, datetime, time, timedelta
+from html import unescape
+from urllib.parse import urlsplit
 
 from backend.adapters.live import INDICES, NEWS, Unavailable, response, symbol
 from backend.services.clock import SH, now
+from backend.services.screener import RISK_NAME
 
 LOG = logging.getLogger("pulse.report")
 # A disclosed sample, not a claim of whole-market coverage or a buy recommendation.
@@ -72,7 +75,8 @@ def impacts(rows):
 def candidate(code, sector, quote, bars, prior_day, target):
     if not quote or quote.get("is_stale") or not quote.get("market_time") or quote["market_time"][:10] != prior_day:
         return None
-    if "ST" in quote["name"].upper() or "退" in quote["name"] or not quote.get("amount") or quote["amount"] < 1e8:
+    name = (quote.get("name") or "").strip()
+    if not name or RISK_NAME.search(name) or not quote.get("amount") or quote["amount"] < 1e8:
         return None
     if packet_status(bars) != "available":
         return None
@@ -111,9 +115,19 @@ class Premarket:
         self.last_attempt = None
         self.enabled = os.getenv("PULSE_SCHEDULER", "0") == "1"
 
-    def list(self):
-        days = [d for (d,) in self.db.execute("SELECT day FROM premarket_reports ORDER BY day DESC LIMIT 60")]
-        return [{k: self.get(day)[k] for k in ("day", "generated_at", "status", "late", "coverage", "title")} for day in days]
+    def list(self, limit=60):
+        rows = self.db.execute(
+            "SELECT COALESCE((SELECT rv.payload FROM premarket_revisions rv "
+            "WHERE rv.day = r.day ORDER BY rv.revision DESC LIMIT 1), r.payload) "
+            "FROM premarket_reports r ORDER BY r.day DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        fields = ("day", "generated_at", "status", "late", "coverage", "title")
+        result = []
+        for (raw,) in rows:
+            item = json.loads(raw)
+            result.append({k: item.get(k) for k in fields})
+        return result
 
     def get(self, day=None, revision=None):
         if day is None:
@@ -135,7 +149,7 @@ class Premarket:
     def status(self):
         return {"enabled": self.enabled, "timezone": "Asia/Shanghai", "schedule": "A股交易日 08:00",
                 "running": self.running, "last_attempt": self.last_attempt, "last_error": self.last_error,
-                "latest": self.list()[:1]}
+                "latest": self.list(1)}
 
     def import_archive(self, encoded):
         """Optional administrator backfill; preserve timestamps and earlier revisions.
@@ -190,12 +204,16 @@ class Premarket:
                 stamp = datetime.fromtimestamp(item["display_time"], SH)
                 oldest = min(oldest, stamp)
                 text = item.get("title") or item.get("content_text") or ""
-                text = re.sub("<[^>]+>", "", text).strip()
+                text = unescape(re.sub("<[^>]+>", "", text)).strip()
                 if start <= stamp <= current and WORLD.search(text):
                     key = str(item["id"])
+                    raw_url = item.get("uri") or ""
+                    parts = urlsplit(raw_url)
+                    host = parts.hostname or ""
+                    safe_url = (raw_url if parts.scheme == "https" and (host == "wallstreetcn.com" or host.endswith(".wallstreetcn.com"))
+                                else f"https://wallstreetcn.com/livenews/{key}")
                     rows[key] = {"id": key, "title": text[:140], "time": stamp.isoformat(),
-                                 "url": item.get("uri") or f"https://wallstreetcn.com/livenews/{key}",
-                                 "importance": item.get("score")}
+                                 "url": safe_url, "importance": item.get("score")}
             cursor = node.get("next_cursor")
             if oldest <= start or not cursor:
                 break
@@ -249,7 +267,7 @@ class Premarket:
                             picks.append(pick)
                 picks.sort(key=lambda r: (-r["score"], r["code"]))
                 news_status = packet_status(headlines)
-                verified_quotes = sum(r.get("market_time", "")[:10] == prior_day and not r.get("is_stale") for r in quotes["data"] or [])
+                verified_quotes = sum((r.get("market_time") or "")[:10] == prior_day and not r.get("is_stale") for r in quotes["data"] or [])
                 available = global_data["coverage"] + (news_status == "available") + (packet_status(sectors) == "available") + bool(verified_quotes)
                 total = global_data["total"] + 3
                 sector_items = (sectors.get("data") or {}).get("items", [])[:20]
@@ -335,7 +353,8 @@ def render_markdown(r):
                   "确认条件：" + pick["trigger"], f'失效参考：前日低点 {n(pick["invalid_below"])}；{pick["risk"]}']
     lines += ["", "## 板块资金TOP20", "", "| 板块 | 主力净额（亿元） | 当日涨跌 |", "|---|---:|---:|"]
     for item in r["sectors"]["items"]:
-        lines.append(f'| {clean(item["name"])} | {n(item["main_net"]/1e8)} | {n(item.get("pct"))}% |')
+        net = item.get("main_net")
+        lines.append(f'| {clean(item["name"])} | {n(net/1e8 if net is not None else None)} | {n(item.get("pct"))}% |')
     lines += ["", f'状态：{r["sectors"]["status"]}。行情时间：{r["sectors"]["market_time"] or "上游未提供，日期未确认"}。',
               str(r["sectors"].get("error") or r["sectors"].get("note") or ""),
               md_link("板块数据来源", r["sectors"].get("source_url")), "", "## 风险与执行条件", ""]

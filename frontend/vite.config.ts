@@ -1,6 +1,23 @@
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('/node_modules/react/') || id.includes('/node_modules/react-dom/') || id.includes('/node_modules/scheduler/')) {
+            return 'react-vendor';
+          }
+          if (id.includes('/node_modules/zrender/')) {
+            return 'zrender';
+          }
+          if (id.includes('/node_modules/echarts/')) {
+            return 'echarts';
+          }
+        },
+      },
+    },
+  },
   server: {
     host: '127.0.0.1',
     fs: {
