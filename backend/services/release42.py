@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import os
+from datetime import timedelta
 import re
 import time
 from collections import OrderedDict, deque
@@ -18,6 +19,8 @@ from backend.services.strategy_inputs import finite, safe_text, present_time
 
 SLOTS = {"09:25":"open", "14:57":"tail"}
 BRIEFS = {"08:30":"盘前简报", "12:31":"午间简报", "14:40":"尾盘简报", "16:05":"收盘简报"}
+BRIEF_GRACE = timedelta(minutes=5)
+BRIEF_RETRY = timedelta(seconds=30)
 SYNC_SYMBOL = re.compile(r"(?:sh|sz|bj)\d{6}\Z")
 AUTH_FAILURES: OrderedDict[str, deque[float]] = OrderedDict()
 
@@ -152,16 +155,29 @@ class ReleaseArchive:
 
     async def tick(self,current):
         slot,day=current.strftime("%H:%M"),current.date().isoformat()
-        if current.weekday()>4 or slot not in (*SLOTS,*BRIEFS):
+        due = [(t, current.replace(hour=int(t[:2]), minute=int(t[3:]), second=0, microsecond=0)) for t in BRIEFS]
+        due = [(t, scheduled) for t, scheduled in due if scheduled <= current < scheduled + BRIEF_GRACE]
+        if current.weekday()>4 or (slot not in SLOTS and not due):
             return
         if slot in SLOTS:
-            previous=self.latest(slot)
-            if previous.get("day")==day and previous["status"]=="ready":
+            captured = self.latest(slot)
+            if captured.get("day") == day and captured["status"] == "ready":
                 return
-        elif any(item["slot"]==slot and item["record"] for item in self.briefs(day)):
-            return
+        if slot not in SLOTS:
+            slot, scheduled = due[-1]
+            previous = next(item["record"] for item in self.briefs(day) if item["slot"] == slot)
+            if previous:
+                # Older releases archived a placeholder without a status. Only keep
+                # legacy records that actually contained observations.
+                status = previous.get("status")
+                if status == "available" or status is None and previous.get("lines") != ["该时点暂无可核验数据"]:
+                    return
+                attempted = timestamp(previous.get("at"))
+                if attempted and current < attempted + BRIEF_RETRY:
+                    return
         clock=await self.market.clock("live")
-        if clock.get("calendar_error") or clock["phase"] in {"holiday","weekend","unknown"}:
+        if (clock.get("calendar_error") or clock["phase"] in {"holiday","weekend","unknown"}
+                or (clock.get("time") or "")[:10] != day):
             return
         if slot in SLOTS:
             if clock["phase"] not in {"pause","close_auction"} or clock["time"][:10]!=day:
@@ -181,25 +197,43 @@ class ReleaseArchive:
                 "captured_at":observed.isoformat(timespec="seconds")},keep=90,replace=True)
             return
         lines=[]
+        available = False
+        observed = now()
+        if not scheduled <= observed < scheduled + BRIEF_GRACE:
+            return
         if slot=="08:30":
             report=self.state.premarket.get(day)
-            if report:
+            generated = timestamp((report or {}).get("generated_at"))
+            if report and generated and generated.date() == current.date() and generated <= observed:
                 lines.append(report["title"]+" · "+report["generated_at"])
+                available = report.get("status") in {"complete", "partial"}
                 for q in (report.get("global") or {}).get("rows",[])[:3]:
-                    if q.get("status")=="available" and finite(q.get("pct")) is not None:
+                    if isinstance(q, dict) and q.get("status")=="available" and finite(q.get("pct")) is not None:
                         lines.append(f'{q["name"]} {q["pct"]:+.2f}%')
         else:
             packet=await self.market.quotes("live",("sh000001","sz399001"),clock)
+            observed = now()
+            if not scheduled <= observed < scheduled + BRIEF_GRACE:
+                return
             for q in packet.get("data") or []:
-                if not q.get("is_stale") and (q.get("market_time") or "")[:10]==day and finite(q.get("pct")) is not None:
-                    lines.append(f'{q["name"]} {q["price"]:.2f} ({q["pct"]:+.2f}%) · {q["market_time"][11:16]}')
+                at = timestamp(q.get("market_time"))
+                price, change = finite(q.get("price")), finite(q.get("pct"))
+                if (not packet.get("is_stale") and not q.get("is_stale") and at
+                        and at.date() == current.date() and at <= observed and price and price > 0 and change is not None):
+                    lines.append(f'{q["name"]} {price:.2f} ({change:+.2f}%) · {at.strftime("%H:%M")}')
+            available = bool(lines)
             rank=self.latest("14:57" if slot=="16:05" else "09:25")
             if rank.get("day")==day and rank["status"]=="ready":
                 lines.append(f'{rank["slot"]} 时点候选 {len(rank["items"])} 只')
             if slot=="16:05":
                 lines.append("龙虎榜已有当日披露" if self.state.daily_lhb.get(day) else "龙虎榜等待当日披露")
-        self.market.cache.record("live:briefs",day+"T"+slot,{"at":now().isoformat(timespec="seconds"),
-                                 "lines":lines or ["该时点暂无可核验数据"]},keep=360)
+        if not available:
+            lines.insert(0, "该时点暂无可核验行情，恢复窗口内继续重试")
+        self.market.cache.record("live:briefs",day+"T"+slot,{
+            "at":observed.isoformat(timespec="seconds"), "scheduled_for":scheduled.isoformat(timespec="seconds"),
+            "late":observed >= scheduled + timedelta(minutes=1), "status":"available" if available else "unavailable",
+            "attempts":(previous or {}).get("attempts", 0) + 1, "lines":lines,
+        },keep=360,replace=True)
 
     async def loop(self):
         if os.getenv("PULSE_SCHEDULER")!="1":
