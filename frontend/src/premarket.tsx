@@ -20,6 +20,8 @@ export function Premarket({revision,openChart}:{revision:number;openChart:(code:
   const feed=useFeed<Report>('/api/reports/'+day,'live',60_000,revision);
   const archive=useFeed<Pick<Report,'day'|'generated_at'|'status'>[]>('/api/reports','live',60_000,revision);
   const status=useFeed<Status>('/api/reports/status','live',30_000,revision);
+  const briefs=useFeed<{slot:string;title:string;record:{at:string;lines:string[]}|null}[]>(
+    '/api/reports/briefs'+(day==='latest'?'':'?day='+day),'live',60000,revision);
   const report=feed?.data;
   const schedule=status?.data;
   const renderWorld=(rows:WorldQuote[])=><div className="report-world-grid">{rows.map(q=>{
@@ -40,6 +42,7 @@ export function Premarket({revision,openChart}:{revision:number;openChart:(code:
       <option value="latest">最新报告</option>{archive?.data?.map(r=><option value={r.day} key={r.day}>{r.day}</option>)}</select></label>
       {report&&<a className="btn report-export" href={'/api/reports/'+report.day+'.md'} download>导出 Markdown ↓</a>}
     </div></header>
+    <details className="research-foot"><summary>交易日四次简报 · 北京时间</summary>{briefs?.data?.map(b=><article key={b.slot}><h4>{b.slot} {b.title}</h4>{b.record?<><small>{timeText(b.record.at)}</small>{b.record.lines.map((line,i)=><p key={i}>{line}</p>)}</>:<p>该时点暂无归档</p>}</article>)}</details>
     {!report?<div className="report-pending"><span className="kicker">REPORT STATUS</span><h3>{schedule?.running?'正在采集和生成盘前报告':'等待首份盘前报告'}</h3>
       <p>{schedule?.last_error??feed?.error??'每个A股交易日08:00开始采集。生成后可在这里阅读和导出。'}</p>
       <small>官方日历未确认时等待重试。08:00后恢复服务会在09:15前补生成，并显示实际时间。</small></div>:

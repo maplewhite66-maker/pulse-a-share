@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 
 from starlette.responses import PlainTextResponse
 
-from backend.local_access import BODY_LIMIT, WS_CLIENT_LIMIT
+from backend.local_access import BODY_LIMIT, SYNC_LIMIT, WS_CLIENT_LIMIT
 
 
 class CloudAccess:
@@ -111,7 +111,7 @@ class CloudAccess:
             await send(message)
 
         if scope["method"] not in {"GET", "HEAD", "OPTIONS"}:
-            if scope["method"] != "POST" or normalized_path != "/api/stocks/screen":
+            if scope["method"] != "POST" or normalized_path not in {"/api/stocks/screen", "/api/user/sync"}:
                 return await PlainTextResponse("Method not allowed", 405)(scope, receive, secured_send)
             body = bytearray()
             try:
@@ -121,7 +121,7 @@ class CloudAccess:
                         if part["type"] == "http.disconnect":
                             return
                         chunk = part.get("body", b"")
-                        if len(body) + len(chunk) > BODY_LIMIT:
+                        if len(body) + len(chunk) > (SYNC_LIMIT if normalized_path == "/api/user/sync" else BODY_LIMIT):
                             return await PlainTextResponse("Request body too large", 413)(scope, receive, secured_send)
                         body.extend(chunk)
                         if not part.get("more_body"):

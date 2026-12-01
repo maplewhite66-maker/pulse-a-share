@@ -1,11 +1,11 @@
 import {memo,useEffect,useMemo,useRef} from 'react';
 import {init,use,type EChartsCoreOption,type EChartsType} from 'echarts/core';
 import {BarChart,CandlestickChart,LineChart} from 'echarts/charts';
-import {GridComponent,TooltipComponent,DataZoomComponent,AxisPointerComponent} from 'echarts/components';
+import {GridComponent,TooltipComponent,DataZoomComponent,AxisPointerComponent,MarkPointComponent} from 'echarts/components';
 import {CanvasRenderer} from 'echarts/renderers';
-import type {Bar,Flow} from './data';
+import type {Bar,Flow,SignalMark} from './data';
 
-use([BarChart,CandlestickChart,LineChart,GridComponent,TooltipComponent,DataZoomComponent,AxisPointerComponent,CanvasRenderer]);
+use([BarChart,CandlestickChart,LineChart,GridComponent,TooltipComponent,DataZoomComponent,AxisPointerComponent,MarkPointComponent,CanvasRenderer]);
 const red='#ff656f',green='#27d8a8',teal='#49dfc2',line='#222d3a',dim='#8798aa',font='Consolas, monospace';
 const tooltip={trigger:'axis',backgroundColor:'#111c29',borderColor:'#344759',textStyle:{color:'#e4edf5',fontFamily:font,fontSize:11},axisPointer:{type:'cross'},confine:true};
 const labels={color:dim,fontSize:10,fontFamily:font};
@@ -24,7 +24,7 @@ function Canvas({option,label}:{option:EChartsCoreOption;label:string}){
   return <div ref={root} className="echart" role="img" aria-label={label}/>;
 }
 
-export const PriceChart=memo(function PriceChart({bars,view,period,volumeUnit}:{bars:Bar[];view:'kline'|'line'|'macd'|'rsi';period:string;volumeUnit:string}){
+export const PriceChart=memo(function PriceChart({bars,view,period,volumeUnit,signals}:{bars:Bar[];signals?:SignalMark[];view:'kline'|'line'|'macd'|'rsi';period:string;volumeUnit:string}){
   const option=useMemo<EChartsCoreOption>(()=>{
     const minute=period.startsWith('m')&&period!=='month';
     const dates=bars.map(r=>minute?r.t.slice(5,10)+' '+r.t.slice(11,16):r.t.slice(0,10));
@@ -35,6 +35,10 @@ export const PriceChart=memo(function PriceChart({bars,view,period,volumeUnit}:{
       {name:'MA5',type:'line',data:bars.map(r=>r.ma5),symbol:'none',lineStyle:{color:'#efb16e',width:1.15},itemStyle:{color:'#efb16e'}},
       {name:'MA20',type:'line',data:bars.map(r=>r.ma20),symbol:'none',lineStyle:{color:'#86a3ff',width:1.15},itemStyle:{color:'#86a3ff'}}];
     const simple={name:'收盘',type:'line',data:bars.map(r=>r.close),symbol:'none',lineStyle:{color:teal,width:1.6},areaStyle:{color:'#29c6ac22'},itemStyle:{color:teal}};
+    const markPoint={symbolSize:28,label:{fontSize:9},data:(signals??[]).map(s=>({
+      name:s.kind,value:s.kind,coord:[s.t.slice(5,10)+' '+s.t.slice(11,16),s.price],
+      itemStyle:{color:s.kind.startsWith('B')?'#ab394d':'#177962'}
+    }))};
     const top=view==='line'?[simple]:price;
     const bottom=view==='rsi'?[{name:'RSI14',type:'line',data:bars.map(r=>r.rsi),xAxisIndex:1,yAxisIndex:1,symbol:'none',lineStyle:{color:'#a99cff'}}]:
       view==='macd'?[{name:'MACD',type:'bar',data:bars.map(r=>({value:r.macd,itemStyle:{color:(r.macd??0)>=0?red:green}})),xAxisIndex:1,yAxisIndex:1},
@@ -48,9 +52,9 @@ export const PriceChart=memo(function PriceChart({bars,view,period,volumeUnit}:{
         min:view==='rsi'?0:undefined,max:view==='rsi'?100:undefined,
         axisLabel:indicators?labels:{...labels,formatter:(v:number)=>v>=1e8?(v/1e8).toFixed(1)+'亿':v>=1e4?(v/1e4).toFixed(0)+'万':String(v)},splitLine}],
       dataZoom:[{type:'inside',xAxisIndex:[0,1],zoomOnMouseWheel:true,moveOnMouseMove:true}],
-      series:[...top,...bottom],
+      series:[{...top[0],markPoint},...top.slice(1),...bottom],
     };
-  },[bars,view,period,volumeUnit]);
+  },[bars,view,period,volumeUnit,signals]);
   return <Canvas label="价格走势与成交量或技术指标，可滚轮缩放" option={option}/>;
 });
 

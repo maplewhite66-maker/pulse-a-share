@@ -74,7 +74,7 @@ export function Tracking({mode,items,setItems,active,packet,visible,add,openChar
           const relative=price!=null&&r.baseline?(price/r.baseline.price-1)*100:null;
           const pending=stale&&price!=null?'报价滞后':!q?sample?'使用上次记录':'待报价':'';
           const state=pending||(r.upper!=null&&price!=null&&price>=r.upper?'达到上限':
-            r.lower!=null&&price!=null&&price<=r.lower?'达到下限':r.upper!=null||r.lower!=null?'追踪中':'未设价格线');
+            r.lower!=null&&price!=null&&price<=r.lower?'触及止损':r.reduce!=null&&price!=null&&price<=r.reduce?'触及减仓':r.upper!=null||r.lower!=null||r.reduce!=null?'追踪中':'未设价格线');
           return <tr key={r.code} className={current?.code===r.code?'picked':''}>
             <td><button className="plain row-link" onClick={()=>setSelected(r.code)}>{r.name}<small>{r.code.toUpperCase()}</small></button></td>
             <td>{fmt(price)}</td><td className={tone(move)}>{percent(move)}</td>
@@ -92,15 +92,16 @@ export function Tracking({mode,items,setItems,active,packet,visible,add,openChar
 
 function TrackDetail({stock,update,remove,openChart}:{stock:Tracked;update:(fn:(r:Tracked)=>Tracked)=>void;remove:()=>void;openChart:()=>void}){
   const [upper,setUpper]=useState(stock.upper?.toString()??''),[lower,setLower]=useState(stock.lower?.toString()??'');
+  const [reduce,setReduce]=useState(stock.reduce?.toString()??'');
   const [note,setNote]=useState(stock.note),[message,setMessage]=useState('');
   const last=stock.samples.at(-1);
   const save=(e:FormEvent)=>{
     e.preventDefault();
-    const high=upper===''?null:Number(upper),low=lower===''?null:Number(lower);
-    if((high!=null&&(!Number.isFinite(high)||high<=0))||(low!=null&&(!Number.isFinite(low)||low<=0))||(high!=null&&low!=null&&high<=low)){
-      setMessage('价格必须大于 0，且上限须高于下限。');return;
+    const high=upper===''?null:Number(upper),low=lower===''?null:Number(lower),mid=reduce===''?null:Number(reduce);
+    if((mid!=null&&(!Number.isFinite(mid)||mid<=0||(low!=null&&mid<=low)||(high!=null&&mid>=high)))||(high!=null&&(!Number.isFinite(high)||high<=0))||(low!=null&&(!Number.isFinite(low)||low<=0))||(high!=null&&low!=null&&high<=low)){
+      setMessage('价格须为正数，已填写的价格须满足止损价 < 减仓价 < 止盈价。');return;
     }
-    update(r=>({...r,upper:high,lower:low,note:note.trim()}));setMessage('追踪条件已保存');
+    update(r=>({...r,upper:high,lower:low,reduce:mid,note:note.trim()}));setMessage('追踪条件已保存');
   };
   return <article className="track-detail"><div className="track-title"><div><h3>{stock.name}</h3><span className="muted">{stock.code.toUpperCase()}</span></div>
     <button className="btn" onClick={openChart}>查看走势</button></div>
@@ -109,8 +110,9 @@ function TrackDetail({stock,update,remove,openChart}:{stock:Tracked;update:(fn:(
     <Sparkline samples={stock.samples}/>
     {last&&<div className="micro">最近报价 {timeText(last.time)} · {stock.samples.length} 条本地快照</div>}
     <form className="track-form" onSubmit={save}>
-      <label>下限价（元）<input type="number" min=".001" step="any" value={lower} onChange={e=>setLower(e.target.value)}/></label>
-      <label>上限价（元）<input type="number" min=".001" step="any" value={upper} onChange={e=>setUpper(e.target.value)}/></label>
+      <label>减仓价（元）<input type="number" min=".001" step="any" value={reduce} onChange={e=>setReduce(e.target.value)}/></label>
+      <label>止损价（元）<input type="number" min=".001" step="any" value={lower} onChange={e=>setLower(e.target.value)}/></label>
+      <label>止盈价（元）<input type="number" min=".001" step="any" value={upper} onChange={e=>setUpper(e.target.value)}/></label>
       <label className="track-note">追踪备注<textarea maxLength={240} value={note} placeholder="记录观察理由或计划" onChange={e=>setNote(e.target.value)}/></label>
       <div className="track-note button-row"><button className="btn research-primary" type="submit">保存条件</button>
         <button className="btn" type="button" disabled={!last} onClick={()=>{update(r=>({...r,baseline:r.samples.at(-1)??r.baseline}));setMessage('基准已更新为最近有效报价')}}>重置基准</button>
@@ -119,7 +121,7 @@ function TrackDetail({stock,update,remove,openChart}:{stock:Tracked;update:(fn:(
     {message&&<div className="micro track-message" role="status">{message}</div>}
     <div className="track-events"><h4>价格穿越记录 <span className="badge">{stock.events.length}</span></h4>
       {stock.events.length?stock.events.slice(-6).reverse().map(event=><div key={event.time+event.direction}>
-        <span>{event.direction==='upper'?'向上穿越':'向下穿越'} {fmt(event.target)} 元</span><b>{fmt(event.price)} 元</b><small>{timeText(event.time)}</small>
+        <span>{event.direction==='upper'?'触及止盈':event.direction==='reduce'?'触及减仓':'触及止损'} {fmt(event.target)} 元</span><b>{fmt(event.price)} 元</b><small>{timeText(event.time)}</small>
       </div>):<p className="micro">暂无穿越记录。已有两条有效报价并跨过价格线时记录。</p>}
     </div>
   </article>;

@@ -60,7 +60,7 @@ def market_breadth(rows):
         return None
     return {"up": sum(x > 0 for x in changes), "down": sum(x < 0 for x in changes),
             "flat": sum(x == 0 for x in changes), "covered": len(changes), "total": len(rows),
-            "amount": sum(r["amount"] for r in rows if r["amount"] is not None)}
+            "amount": sum(r["amount"] for r in rows) if all(r.get("amount") is not None for r in rows) else None}
 
 
 def screen(rows, query, market_time):
