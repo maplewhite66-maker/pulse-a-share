@@ -62,7 +62,8 @@ def parse_chart(payload, symbol, current):
             series[at.astimezone(zone).date()] = value
     days = sorted(day for day in series if day < local_day)
     reference = series[days[-1]] if days else number(meta.get("previousClose"))
-    if reference is None and len(series) <= 1:
+    # chartPreviousClose refers to the start of the requested chart range.
+    if reference is None and meta.get("range") == "1d":
         reference = number(meta.get("chartPreviousClose"))
     if reference is not None and reference <= 0:
         reference = None

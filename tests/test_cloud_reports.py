@@ -336,13 +336,20 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         single_bar_payload = {
             "chart": {"result": [{
                 "meta": {"symbol": "CNH=X", "regularMarketPrice": 6.6671, "regularMarketTime": stamp,
-                         "previousClose": None, "chartPreviousClose": 6.6515, "exchangeTimezoneName": "Europe/London"},
+                         "range": "1d", "previousClose": None, "chartPreviousClose": 6.6515, "exchangeTimezoneName": "Europe/London"},
                 "timestamp": [stamp],
                 "indicators": {"quote": [{"close": [6.6671]}]},
             }]}
         }
         parsed = parse_chart(single_bar_payload, "CNH=X", datetime(2026, 11, 11, 8, 5, tzinfo=SH))
         self.assertAlmostEqual(parsed["pct"], (6.6671 / 6.6515 - 1) * 100, places=2)
+        meta = single_bar_payload["chart"]["result"][0]["meta"]
+        meta["range"] = "5d"
+        current = datetime(2026, 11, 11, 8, 5, tzinfo=SH)
+        self.assertIsNone(parse_chart(single_bar_payload, "CNH=X", current)["pct"])
+        meta["previousClose"] = 6.65
+        self.assertAlmostEqual(parse_chart(single_bar_payload, "CNH=X", current)["pct"], (6.6671 / 6.65 - 1) * 100, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
