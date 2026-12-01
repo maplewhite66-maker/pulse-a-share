@@ -12,8 +12,10 @@ INITIAL = 1_000_000
 WEEKLY_TARGET = 5
 EXIT_AT = "10:00"
 CLOSE_AT = "15:00"
-STOP = -.02
-TAKE = .03
+STOP = -.018
+TAKE = .035
+TRAIL_ARM = .015
+TRAIL_GIVEBACK = .006
 STAMP_TAX = .0005
 TRANSFER_FEE = .00001
 TIME_SLOTS = (EXIT_AT, *SLOTS.values(), CLOSE_AT)
@@ -134,7 +136,7 @@ class PaperAccount:
                 "profit_factor": gains/losses if losses else None,
                 "sellable": sum(t["entry_at"][:10] < day for t in positions),
                 "day_halted": a.get("halt_day") == day,
-                "strategy": "2.4.1 · 盘口执行 / 风险退出",
+                "strategy": "2.5 · 盘口执行 / 移动锁利与风险退出",
                 "weekly_opened": len(opened), "weekly_closed": len(week_closed),
                 "wins": sum(t["net"] > 0 for t in closed), "closed": len(closed),
                 "drawdown": max(0, 1 - value/a["peak"]), "limits": PROFILES[a["profile"]],
@@ -261,8 +263,11 @@ class PaperAccount:
             if at[:10] <= trade["entry_at"][:10]:
                 continue
             move = q["price"] / trade["entry_price"] - 1
+            best = trade.get("best_move", move)
+            trailing_hit = best >= TRAIL_ARM and (best - move) >= TRAIL_GIVEBACK and move >= .005
             reason = ("盘中止损观察线触发。" if move <= STOP else "盘中止盈观察线触发。"
-                      if move >= TAKE else "持仓到达次日 10:00 退出时点。" if at[11:16] >= EXIT_AT else None)
+                      if move >= TAKE else "移动止盈保护触发，锁定日内利润。" if trailing_hit
+                      else "持仓到达次日 10:00 退出时点。" if at[11:16] >= EXIT_AT else None)
             if reason:
                 fill = executable(q, "bid", current_stamp, after=after)
                 if not fill or fill[1] < trade["shares"]:
@@ -294,12 +299,21 @@ class PaperAccount:
         if batch is None:
             return None if elapsed < 240 else "未找到对应的小时扫描，跳过开仓。"
         opened_week = sum(week_key(t["entry_at"][:10]) == week_key(day) for t in a["trades"])
-        validated = batch["items"]
+        edge_key = lambda r: (
+            -((r.get("wilson_lower") if r.get("wilson_lower") is not None else r.get("win_rate") or 0)
+              * max(r.get("mean_net") if r.get("mean_net") is not None else .01, .001)),
+            -(r.get("samples") or 0),
+            r["code"],
+        )
+        validated = sorted(batch["items"], key=edge_key)
         trials = []
         if opened_week < WEEKLY_TARGET:
-            trials = sorted((r for r in batch.get("checks", []) if r["samples"] >= 5 and r["win_rate"] >= .50
-                             and r["mean_net"] > 0 and r["coverage"] >= .90 and r["unresolved"] == 0),
-                            key=lambda r: (-r["wilson_lower"], -r["samples"], r["code"]))
+            trials = sorted((r for r in batch.get("checks", [])
+                             if r["samples"] >= 15 and r["win_rate"] >= .68
+                             and (r.get("wilson_lower") or 0) >= .50
+                             and (r.get("mean_net") or 0) >= .004
+                             and r["coverage"] >= .90 and r["unresolved"] == 0),
+                            key=edge_key)
         candidates = [(r, "validated") for r in validated] + [(r, "trial") for r in trials]
         already_held = {t["code"] for t in positions}
         unique = {}

@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from backend.adapters.live import Unavailable
 from backend.services.clock import now
 
-# Sixty watchlist symbols, one hundred tracked stocks and the open chart.
-QUOTE_SYMBOL_LIMIT = 161
+# 120 watchlist symbols, 200 tracked stocks and the open chart.
+QUOTE_SYMBOL_LIMIT = 321
 # A fully qualified ticker such as 600519.SH has nine characters plus a separator.
 QUOTE_LIST_LIMIT = QUOTE_SYMBOL_LIMIT * 10
+QUOTE_BATCH_SIZE = 90
 
 
 @dataclass
@@ -71,9 +72,9 @@ class QuoteBatcher:
     async def flush(self):
         loop = asyncio.get_running_loop()
         try:
-            await asyncio.sleep(.025)
+            await asyncio.sleep(.010)
             while self.queue:
-                codes, self.queue = self.queue[:60], self.queue[60:]
+                codes, self.queue = self.queue[:QUOTE_BATCH_SIZE], self.queue[QUOTE_BATCH_SIZE:]
                 await asyncio.sleep(max(0, self.next_request - loop.time()))
                 try:
                     packet = await self.provider.quotes(tuple(codes))
@@ -103,10 +104,10 @@ class QuoteBatcher:
                         if code in self.pending:
                             self.fail(code, error, 8)
                 finally:
-                    self.next_request = loop.time() + .25
-                if len(self.samples) > 1200:
-                    self.samples = dict(sorted(self.samples.items(), key=lambda item: item[1].at, reverse=True)[:1200])
-                if len(self.failures) > 1200:
+                    self.next_request = loop.time() + .06
+                if len(self.samples) > 3000:
+                    self.samples = dict(sorted(self.samples.items(), key=lambda item: item[1].at, reverse=True)[:2400])
+                if len(self.failures) > 2400:
                     self.failures = {code: v for code, v in self.failures.items() if v[0] > loop.time()}
         finally:
             self.task = None

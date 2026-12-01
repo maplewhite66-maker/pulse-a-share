@@ -385,5 +385,190 @@ class Pulse42OptimizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(throttled.exception.status_code, 429)
 
 
+class SpeedPoolAndStrategyTests(unittest.IsolatedAsyncioTestCase):
+    def test_batched_cache_queries_and_120_stock_tail_alerts_capacity(self):
+        cache = Cache(":memory:")
+        self.addCleanup(cache.db.close)
+        for idx, key in enumerate(("k1", "k2")):
+            for step in range(4):
+                stamp = f"2026-11-20T14:4{step + idx}:00+08:00"
+                cache.record(key, stamp, {"v": step + idx * 10})
+        many = cache.history_many(["k1", "k2", "missing"], limit=2)
+        self.assertEqual([r["v"] for _, r in many["k1"]], [3, 2])
+        self.assertEqual([r["v"] for _, r in many["k2"]], [13, 12])
+        self.assertNotIn("missing", many)
+
+        window = cache.history_window(["k1", "k2"], "2026-11-20T14:41:00+08:00", "2026-11-20T14:43:00+08:00", limit=2)
+        self.assertEqual([r["v"] for _, r in window["k1"]], [3, 2])
+        self.assertEqual([r["v"] for _, r in window["k2"]], [12, 11])
+
+        bounds = cache.history_bounds(["k1", "k2"], "2026-11-20T14:41:00+08:00", "2026-11-20T14:44:00+08:00")
+        self.assertEqual(bounds["k1"][0][1]["v"], 1)
+        self.assertEqual(bounds["k1"][1][1]["v"], 3)
+        self.assertEqual(bounds["k2"][0][1]["v"], 10)
+        self.assertEqual(bounds["k2"][1][1]["v"], 13)
+
+        codes_120 = ",".join(f"sh{600100 + i}" for i in range(120))
+        self.assertGreater(len(codes_120), 700)
+        codes_121 = codes_120 + ",sh600519"
+        app = create_app(database=":memory:", access="local",
+                         transport=httpx.MockTransport(lambda _: httpx.Response(503)))
+        with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+            tail_ok = client.get("/api/tail", params={"mode": "demo", "codes": codes_120})
+            alerts_ok = client.get("/api/alerts", params={"mode": "demo", "codes": codes_120})
+            self.assertEqual(tail_ok.status_code, 200)
+            self.assertEqual(alerts_ok.status_code, 200)
+            self.assertEqual(client.get("/api/tail", params={"mode": "demo", "codes": codes_121}).status_code, 422)
+            self.assertEqual(client.get("/api/alerts", params={"mode": "demo", "codes": codes_121}).status_code, 422)
+
+    async def test_paper_account_trailing_profit_lock_and_strict_trial_filter(self):
+        from types import SimpleNamespace
+        from backend.services.paper import PaperAccount
+
+        cache = Cache(":memory:")
+        market = SimpleNamespace(cache=cache, quotes=AsyncMock(), clock=AsyncMock(), get=AsyncMock(),
+                                 hourly=SimpleNamespace(history=lambda: []))
+        paper = PaperAccount(market)
+        try:
+            account = paper.load()
+            row = {"code": "sh600519", "name": "测试龙头", "wins": 26, "samples": 32, "win_rate": 0.8125,
+                   "entry_floor": 9.90, "entry_cap": 10.05}
+            opened = paper.buy(account, row, "validated", (10.0, 2000, "2026-11-19T14:30:10+08:00"),
+                               10.0, 60_000, "14:00")
+            self.assertTrue(opened)
+            paper.save(account)
+
+            # Next trading morning 09:40: price rallies +2.1% (>= +1.5% trail arm), updating best_move.
+            t1_peak = datetime(2026, 11, 20, 9, 40, 10, tzinfo=SH)
+            clock = {"latest_day": "2026-11-20", "phase": "morning", "time": t1_peak.isoformat()}
+            market.quotes.return_value = {"data": [{
+                "code": "sh600519", "price": 10.22, "market_time": "2026-11-20T09:40:05+08:00",
+                "is_stale": False, "inactive": False,
+                "book": [{"bid": 10.21, "ask": 10.22, "bid_lots": 50, "ask_lots": 50}],
+            }]}
+            account = paper.load()
+            changed, pending = await paper.reprice(account, t1_peak, clock)
+            self.assertTrue(changed)
+            self.assertFalse(pending)
+            self.assertIsNone(account["trades"][0]["exit_at"])
+            self.assertGreaterEqual(account["trades"][0]["best_move"], 0.015)
+
+            # 09:44 pullback to 10.12 (+1.1%, >0.6% giveback from peak) locks net profit before 10:00.
+            t1_pullback = datetime(2026, 11, 20, 9, 44, 10, tzinfo=SH)
+            market.quotes.return_value = {"data": [{
+                "code": "sh600519", "price": 10.12, "market_time": "2026-11-20T09:44:05+08:00",
+                "is_stale": False, "inactive": False,
+                "book": [{"bid": 10.12, "ask": 10.13, "bid_lots": 50, "ask_lots": 50}],
+            }]}
+            changed, _ = await paper.reprice(account, t1_pullback, clock)
+            self.assertTrue(changed)
+            closed_trade = account["trades"][0]
+            self.assertIn("移动止盈保护触发", closed_trade["exit_reason"])
+            self.assertGreater(closed_trade["net"], 0)
+
+            # Low-conviction trial check (samples=12 or win_rate=0.58) is rejected instead of burning fees.
+            weak_batch = {"slot": "10:30", "entry_at": "2026-11-20T11:00:00+08:00", "items": [], "checks": [
+                {"code": "sz000001", "name": "弱样本", "samples": 12, "wins": 9, "win_rate": 0.75,
+                 "wilson_lower": 0.46, "mean_net": 0.005, "coverage": 0.95, "unresolved": 0,
+                 "entry_floor": 9.9, "entry_cap": 10.1},
+                {"code": "sz000002", "name": "低胜率", "samples": 20, "wins": 11, "win_rate": 0.55,
+                 "wilson_lower": 0.35, "mean_net": 0.005, "coverage": 0.95, "unresolved": 0,
+                 "entry_floor": 9.9, "entry_cap": 10.1},
+            ]}
+            market.hourly = SimpleNamespace(history=lambda: [weak_batch])
+            msg = await paper.open_one(account, "2026-11-20", "11:00", "2026-11-20T11:00:00+08:00",
+                                       35, False, datetime(2026, 11, 20, 11, 0, 35, tzinfo=SH), clock)
+            self.assertEqual(msg, "无符合证据门槛的标的，保留现金。")
+        finally:
+            await cache.close()
+
+    def test_buy_candidates_and_hourly_reject_bull_traps_and_negative_expectancy(self):
+        from backend.services.hourly import BAR_TIMES, evaluate, signal
+        from backend.services.ideas import rank_candidate
+
+        stamp = "2026-11-20T09:42:10+08:00"
+        base_quote = {
+            "code": "sh600519", "name": "稳健突破", "market_time": stamp, "is_stale": False,
+            "open": 10.0, "low": 9.98, "high": 10.32, "price": 10.28, "pct": 2.8,
+            "amount": 1.2e8, "volume": 11_750_000, "vol_ratio": 2.1, "turnover": 4.2, "main_net": 2.5e7,
+            "book": [{"bid": 10.27, "ask": 10.28, "bid_lots": 80, "ask_lots": 40}] * 5,
+        }
+        good, _ = rank_candidate("open", base_quote, base_quote, "2026-11-20T09:42:20+08:00")
+        self.assertIsNotNone(good)
+
+        # Long upper shadow bull trap: spiked +5.5% to 10.55 then dumped back to 10.12.
+        bull_trap = {**base_quote, "high": 10.55, "price": 10.12, "pct": 1.2, "amount": 1.2e8, "volume": 11_880_000}
+        self.assertEqual(rank_candidate("open", bull_trap, bull_trap, "2026-11-20T09:42:20+08:00"), (None, False))
+
+        # Trading below session VWAP (vwap = 10.35 > price = 10.15).
+        below_vwap = {**base_quote, "high": 10.40, "price": 10.15, "pct": 1.5, "amount": 1.035e8, "volume": 10_000_000}
+        self.assertEqual(rank_candidate("open", below_vwap, below_vwap, "2026-11-20T09:42:20+08:00"), (None, False))
+
+        # Hourly signal rejects upper-wick exhaustion (>60% of bar range above close).
+        prev_day = {"15:00": {"close": 10.0, "volume": 1000, "amount": 10000, "open": 9.9, "high": 10.05, "low": 9.85}}
+        exhausted_day = {
+            "10:00": {"open": 10.0, "high": 10.10, "low": 9.98, "close": 10.05, "volume": 1000, "amount": 10030},
+            "10:30": {"open": 10.05, "high": 10.45, "low": 10.05, "close": 10.15, "volume": 1200, "amount": 12200},
+        }
+        self.assertIsNone(signal(exhausted_day, prev_day, "10:30"))
+
+        # Hourly evaluate rejects >80% win-rate traps whose mean net return is negative.
+        sessions = [f"2026-01-{i:02d}" for i in range(1, 32)] + [f"2026-02-{i:02d}" for i in range(1, 29)] + [
+            f"2026-03-{i:02d}" for i in range(1, 32)
+        ] + [f"2026-04-{i:02d}" for i in range(1, 15)]
+        days = {}
+        for idx, d in enumerate(sessions):
+            # Build clean setups where 85% win +0.25% gross (~ +0.05% net) and 15% lose -3.5% net -> mean_net < 0.
+            exit_close = 10.22 if idx % 7 != 0 else 9.75
+            days[d] = {
+                t: {"open": 10.02, "high": 10.25, "low": 10.00, "close": 10.18, "volume": 1500, "amount": 15200}
+                for t in BAR_TIMES
+            }
+            days[d]["10:00"] = {"open": 10.02, "high": max(10.25, exit_close), "low": min(10.0, exit_close),
+                                "close": exit_close, "volume": 1500, "amount": 15200}
+            days[d]["10:30"] = {"open": 10.05, "high": 10.20, "low": 10.04, "close": 10.18, "volume": 1800, "amount": 18250}
+            days[d]["11:00"] = {"open": 10.17, "high": 10.22, "low": 10.15, "close": 10.18, "volume": 1600, "amount": 16288}
+            days[d]["15:00"] = {"open": 10.00, "high": 10.05, "low": 9.95, "close": 10.00, "volume": 1500, "amount": 15000}
+        ev = evaluate(days, sessions, "10:30")
+        self.assertGreater(ev["win_rate"], 0.80)
+        self.assertLess(ev["mean_net"], 0)
+        self.assertFalse(ev["eligible"])
+
+    def test_ground_volume_kelly_sizing_and_intraday_whipsaw_suppression(self):
+        from backend.adapters.live import market_stamp
+        from backend.services.analytics import indicators
+        from backend.services.ground_volume_engine import kelly_position_cap, ranking_score
+        from backend.services.release42 import signals
+
+        lucky_one = {
+            "max_drawdown": 8.0,
+            "horizons": {"3": {"mean_return": 0.8}, "5": {"samples": 1, "win_rate": 100.0, "mean_return": 1.2, "payoff_ratio": None}},
+        }
+        proven_multi = {
+            "max_drawdown": 2.5,
+            "horizons": {"3": {"mean_return": 2.4}, "5": {"samples": 12, "win_rate": 83.3, "mean_return": 4.2, "payoff_ratio": 2.8}},
+        }
+        self.assertGreater(kelly_position_cap(proven_multi), kelly_position_cap(lucky_one))
+        self.assertLess(kelly_position_cap(lucky_one), 20)
+        self.assertGreater(ranking_score(proven_multi, 0.08, 8.0)["win"], ranking_score(lucky_one, 0.08, 8.0)["win"] * 0.95)
+
+        # Sideways oscillation on low volume should not emit rapid-fire whipsaw signals on adjacent bars.
+        chop = []
+        for idx in range(20):
+            p = 10.0 + (0.02 if idx % 2 == 0 else -0.02)
+            chop.append({"t": f"2026-11-20 10:{idx:02d}", "close": p, "volume": 100})
+        emitted = signals(chop)
+        buy_indices = [i for i, r in enumerate(chop) if any(s["t"] == r["t"] and s["kind"].startswith("B") for s in emitted)]
+        for a_idx, b_idx in zip(buy_indices, buy_indices[1:]):
+            self.assertGreaterEqual(b_idx - a_idx, 3)
+
+        self.assertEqual(market_stamp("20261120145632"), "2026-11-20T14:56:32+08:00")
+        self.assertIsNone(market_stamp("20260230093000"))
+        bars = [{"close": float(10 + i * 0.2)} for i in range(25)]
+        enriched = indicators(bars)
+        self.assertAlmostEqual(enriched[-1]["ma5"], sum(b["close"] for b in bars[-5:]) / 5, places=2)
+        self.assertAlmostEqual(enriched[-1]["ma20"], sum(b["close"] for b in bars[-20:]) / 20, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 import {ticker,type Mode} from './data';
 import {newTrack,TRACK_LIMIT,type Tracked} from './tracking';
 
-export const WATCH_LIMIT=60;
+export const WATCH_LIMIT=120;
 // Keep all saved symbols subscribed, plus one additional symbol for the open chart.
 export const POOLED_QUOTE_LIMIT=WATCH_LIMIT+TRACK_LIMIT;
 type Candidate={code:string;name:string;board:string;role:string;boardNet?:number};
@@ -11,7 +11,7 @@ export function readObservationPool(raw:string):{asOf:string;selections:Candidat
   const payload:unknown=JSON.parse(raw.replace(/^\uFEFF/,''));
   if(typeof payload!=='object'||!payload||!('schema' in payload)||payload.schema!=='pulse-observation-pool-v1'||
      !('asOf' in payload)||typeof payload.asOf!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(payload.asOf)||
-     !('selections' in payload)||!Array.isArray(payload.selections)||!payload.selections.length||payload.selections.length>120)
+     !('selections' in payload)||!Array.isArray(payload.selections)||!payload.selections.length||payload.selections.length>240)
     throw new Error('无法识别观察池文件，请选择 PULSE 双池 JSON');
   const selections=payload.selections.map((row:unknown)=>{
     if(typeof row!=='object'||!row||!('code' in row)||typeof row.code!=='string'||

@@ -43,7 +43,7 @@ def fusion_rows(sectors, ground, snapshot, current):
     minute = current.strftime("%H:%M")
     for row in live:
         board_id = row.get("board")
-        if not isinstance(board_id, str) or board_id not in board_ranks:
+        if not isinstance(board_id, str) or board_id not in board_ranks or row.get("ask") is None:
             continue
         f = row["features"]
         if (f.get("capital_verified") is not True or f.get("high_position") is not False
@@ -64,7 +64,9 @@ def fusion_rows(sectors, ground, snapshot, current):
         institutional = f.get("institution_active") is True
         concentrated = f.get("chip_concentration") is True and f.get("shrinking_volume") is True
         capital_score = 25 if institutional else 18 if concentrated else 10
-        score = (6 - rank) * 6 + capital_score + (18 if offense else 0) + (d["score"] * .27 if d else 0)
+        resonance = 8 if offense and d else 0
+        depth_bonus = 3 if row.get("sell_shares", 0) > row.get("buy_shares", 0) * 1.15 else 0
+        score = (6 - rank) * 6 + capital_score + (18 if offense else 0) + (d["score"] * .27 if d else 0) + resonance + depth_bonus
         take, stop = (.03, -.025) if offense else (.023, -.018)
         rows.append({"code": row["code"], "name": row["name"], "price": price, "market_time": row["observed_at"],
                      "board": name, "board_rank": rank, "tracks": tracks, "score": round(score, 3),

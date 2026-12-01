@@ -18,19 +18,24 @@ def indicators(rows):
     dea = ema(dif, 9)
     delta = [b - a for a, b in zip(close, close[1:])]
     gains = losses = None
+    sum5 = sum20 = 0.0
     for i, row in enumerate(rows):
-        row.update({f"ma{n}": round(mean(close[i+1-n:i+1]), 4) if i+1 >= n else None for n in (5, 20)})
+        price = close[i]
+        sum5 += price - (close[i - 5] if i >= 5 else 0.0)
+        sum20 += price - (close[i - 20] if i >= 20 else 0.0)
+        row["ma5"] = round(sum5 / 5, 4) if i >= 4 else None
+        row["ma20"] = round(sum20 / 20, 4) if i >= 19 else None
         if i == 14:
-            gains = mean(max(v, 0) for v in delta[:14])
-            losses = mean(max(-v, 0) for v in delta[:14])
+            gains = sum(max(v, 0.0) for v in delta[:14]) / 14
+            losses = sum(max(-v, 0.0) for v in delta[:14]) / 14
         elif i > 14:
-            v = delta[i-1]
-            gains = (gains*13 + max(v, 0))/14
-            losses = (losses*13 + max(-v, 0))/14
-        rsi = None if gains is None else 100*gains/(gains+losses) if gains+losses else 50
+            v = delta[i - 1]
+            gains = (gains * 13 + max(v, 0.0)) / 14
+            losses = (losses * 13 + max(-v, 0.0)) / 14
+        rsi = None if gains is None else 100 * gains / (gains + losses) if gains + losses else 50
         row.update({"dif": round(dif[i], 4) if i >= 25 else None,
                     "dea": round(dea[i], 4) if i >= 33 else None,
-                    "macd": round(2*(dif[i]-dea[i]), 4) if i >= 33 else None,
+                    "macd": round(2 * (dif[i] - dea[i]), 4) if i >= 33 else None,
                     "rsi": round(rsi, 2) if rsi is not None else None})
     return rows
 

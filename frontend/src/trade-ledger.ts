@@ -17,10 +17,10 @@ export function validateWorkspaceBackup(
   value:WorkspaceBackupData,
   today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short'}).format(new Date()),
 ):WorkspaceBackupData{
-  if(!value||value.version!==1||!Array.isArray(value.watch)||value.watch.length>60||!value.watch.every(isSyncSymbol)||
-      !Array.isArray(value.rules)||value.rules.length>100||!value.rules.every(r=>Boolean(r)&&typeof r==='object')||
+  if(!value||value.version!==1||!Array.isArray(value.watch)||value.watch.length>120||!value.watch.every(isSyncSymbol)||
+      !Array.isArray(value.rules)||value.rules.length>200||!value.rules.every(r=>Boolean(r)&&typeof r==='object')||
       new Set(value.rules.map(r=>r.code)).size!==value.rules.length||
-      !value.plans||typeof value.plans!=='object'||Array.isArray(value.plans)||Object.keys(value.plans).length>300)throw Error('备份结构或数量无效');
+      !value.plans||typeof value.plans!=='object'||Array.isArray(value.plans)||Object.keys(value.plans).length>500)throw Error('备份结构或数量无效');
   for(const r of value.rules){
     if(!isSyncSymbol(r.code)||typeof r.name!=='string'||r.name.length>60||typeof r.note!=='string'||r.note.length>240||
        [r.upper,r.lower,r.reduce].some(v=>v!=null&&!isPositive(v))||(r.baseline!=null&&!isSample(r.baseline))||
@@ -91,11 +91,11 @@ export function fillError(fill:Fill,plan:TradePlan,today:string){
 export type TradeReview={day:string;rows:{code:string;fill:Fill}[]};
 
 export function parseTradeReview(value:string,today:string):TradeReview|null{
-  if(value.length>4_000)return null;
+  if(value.length>8_000)return null;
   try{
     const [day,...entries]:unknown[]=JSON.parse(value);
     if(typeof day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(day)||day>today||
-      new Date(day).toISOString().slice(0,10)!==day||!entries.length||entries.length>20)return null;
+      new Date(day).toISOString().slice(0,10)!==day||!entries.length||entries.length>50)return null;
     const rows:TradeReview['rows']=[];
     for(const entry of entries){
       if(!Array.isArray(entry)||entry.length!==4)return null;

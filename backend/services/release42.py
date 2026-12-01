@@ -39,7 +39,10 @@ def rank_rows(rows, cutoff, slot, history, sort):
             continue
         if slot=="14:57" and (net is None or net<=0):
             continue
-        score = 40*min(ratio/3,1)+35*min(amount/5e8,1)+25*pct/4
+        sweet_gap = 1.0 - max(0.0, abs(pct - 1.8) - 1.0) * 0.25
+        book = book_summary(row.get("book"))
+        book_edge = max(-5.0, min(8.0, book["imbalance_pct"] * 0.16)) if book else 0.0
+        score = 36*min(ratio/3,1)+32*min(amount/5e8,1)+24*max(0.2,sweet_gap)+book_edge
         win_rate = expectancy = None
         rec = history.get(code)
         if isinstance(rec,dict):
@@ -48,7 +51,9 @@ def rank_rows(rows, cutoff, slot, history, sort):
             if end and known and end<=known<=at and end.date()<at.date() and type(n) is int and n>=20 and type(wins) is int and 0<=wins<=n:
                 win_rate=round(100*wins/n,2)
                 expectancy=finite(rec.get("mean_net_return_pct"))
-        output.append(dict(code=code,name=name,price=price,pct=pct,score=round(score,2),amount=amount,market_time=at.isoformat(),
+                if win_rate >= 55 and (expectancy or 0) > 0:
+                    score += min(8.0, (win_rate - 50) * 0.25 + min(3.0, expectancy))
+        output.append(dict(code=code,name=name,price=price,pct=pct,score=round(min(100.0,max(0.0,score)),2),amount=amount,market_time=at.isoformat(),
                            win_rate=win_rate,mean_return=expectancy))
     return sorted((r for r in output if r[sort] is not None),key=lambda r:(-r[sort],-r["score"],-r["amount"],r["code"]))[:10]
 
@@ -106,30 +111,43 @@ def matrix(quote,bars,extras):
 def signals(rows):
     closes,volumes,result=[],[],[]
     day=last_rsi=None
-    for row in rows:
-        stamp,price=row["t"],row["close"]
+    cum_pv=cum_vol=0.0
+    last_buy=last_sell=-10
+    for i,row in enumerate(rows):
+        stamp,price,vol=row["t"],row["close"],row["volume"]
         if stamp[:10]!=day:
             day,closes,volumes,last_rsi=stamp[:10],[],[],None
+            cum_pv=cum_vol=0.0
+            last_buy=last_sell=-10
+        if vol and vol>0:
+            cum_pv+=price*vol
+            cum_vol+=vol
+        vwap=cum_pv/cum_vol if cum_vol>0 else price
         indicator=rsi6(closes[-6:]+[price])
         if indicator is not None:
             avg=sum(closes[-5:])/5
             prev=sum(closes[-6:-1])/5
+            avg_vol=sum(volumes[-5:])/5
             recovers=closes[-1]<=prev and price>avg
             kind=None
-            if last_rsi is not None and last_rsi<=32<indicator:
+            if last_rsi is not None and last_rsi<=32<indicator and i-last_buy>=3:
                 kind="B1"
-            elif recovers and "14:45"<=stamp[11:16]<="14:57" and row["volume"]>1.25*mean(volumes[-5:]):
+            elif recovers and "14:45"<=stamp[11:16]<="14:57" and vol>1.25*avg_vol and price>=vwap*.998 and i-last_buy>=4:
                 kind="B3"
-            elif recovers:
+            elif recovers and indicator<68 and price>=vwap*.998 and vol>=.9*avg_vol and i-last_buy>=5:
                 kind="B2"
-            elif last_rsi is not None and last_rsi>=76>indicator:
+            elif last_rsi is not None and last_rsi>=76>indicator and i-last_sell>=3:
                 kind="S1"
-            elif closes[-1]>=prev and price<avg:
+            elif closes[-1]>=prev and price<avg and (price<vwap or indicator>55) and i-last_sell>=5:
                 kind="S2"
             if kind:
+                if kind.startswith("B"):
+                    last_buy=i
+                else:
+                    last_sell=i
                 result.append({"kind":kind,"price":price,"t":stamp})
         closes.append(price)
-        volumes.append(row["volume"])
+        volumes.append(vol)
         last_rsi=indicator
     return result
 
@@ -248,10 +266,10 @@ class ReleaseArchive:
 
 def _valid_backup_data(data):
     if (not isinstance(data,dict) or set(data)!={"version","watch","rules","plans"} or data["version"]!=1
-            or not isinstance(data["watch"],list) or len(data["watch"])>60
+            or not isinstance(data["watch"],list) or len(data["watch"])>120
             or not all(isinstance(c,str) and SYNC_SYMBOL.fullmatch(c) for c in data["watch"])
-            or not isinstance(data["rules"],list) or len(data["rules"])>100
-            or not isinstance(data["plans"],dict) or len(data["plans"])>300):
+            or not isinstance(data["rules"],list) or len(data["rules"])>200
+            or not isinstance(data["plans"],dict) or len(data["plans"])>500):
         return False
     seen_rules=set()
     for r in data["rules"]:

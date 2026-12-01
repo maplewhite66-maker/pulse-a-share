@@ -5,6 +5,14 @@ export type Quote={code:string;name:string;market_time:string;day:string;bid:num
 export const initialPaper:Account={cash:1_000_000,positions:[],realized:0};
 const charge=(gross:number,sale=false)=>Math.round((Math.max(5,gross*.0005)+gross*(.00001+(sale ? .0005 : 0)))*100)/100;
 
+export function estimatePaperExit(position:Position, bid:number|null){
+  if(bid==null||!Number.isFinite(bid)||bid<=0||position.paid<=0)return null;
+  const gross=position.shares*(bid*.999);
+  const net=gross-charge(gross,true);
+  const pnl=net-position.paid;
+  return {net,pnl,pct:pnl/position.paid};
+}
+
 export function paperFill(account:Account, quote:Quote, side:'buy'|'sell', day:string, open:boolean, now:number){
   const age=now-Date.parse(quote.market_time);
   if(!open||quote.day!==day||!Number.isFinite(age)||age<0||age>120_000)return {error:'仅使用交易时段 120 秒内的报价'};

@@ -34,7 +34,7 @@ export function WorkspaceBackup({watch,rules}:{watch:string[];rules:Tracked[]}){
   }
   return <details className="research-foot"><summary>工作台备份与恢复</summary><p>包含自选、真实模式追踪规则和交易台账。</p>
     <button className="btn" onClick={download}>导出 JSON</button> <label>读取备份文件 <input type="file" accept=".json" onChange={async e=>{
-      const file=e.currentTarget.files?.[0];e.currentTarget.value='';setPending(null);if(!file)return;try{if(file.size>524288)throw Error('文件超过 512 KB');setPending(validate(JSON.parse(await file.text())));setMessage('文件已读取')}catch(err){setMessage(String(err))}
+      const file=e.currentTarget.files?.[0];e.currentTarget.value='';setPending(null);if(!file)return;try{if(file.size>1_048_576)throw Error('文件超过 1 MB');setPending(validate(JSON.parse(await file.text())));setMessage('文件已读取')}catch(err){setMessage(String(err))}
     }}/></label>
     <p><label>私人同步密钥 <input type="password" autoComplete="off" value={token} onChange={e=>{setToken(e.target.value);setRevision(null);setPending(null)}}/></label>
       <button className="btn" disabled={!token} onClick={()=>void cloud(false)}>读取云端版本</button>

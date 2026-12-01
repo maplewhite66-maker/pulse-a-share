@@ -18,7 +18,7 @@ SCHEDULE = [
     {"time":"09:15–09:20", "stage":"竞价观察", "action":"分开记录普通报价及可核验的虚拟撮合；竞价只观察"},
     {"time":"09:20–09:25", "stage":"竞价后段", "action":"继续观察；交易所此阶段不接受撤单"},
     {"time":"09:25–09:30", "stage":"等待开盘", "action":"保留竞价观察快照，等待连续竞价量价验证"},
-    {"time":"09:30–10:00", "stage":"开盘候选", "action":"全市场成交额榜初筛，最多复核32只；沿用开盘量价条件"},
+    {"time":"09:30–10:00", "stage":"开盘候选", "action":"全市场成交额榜初筛，最多复核48只；沿用开盘量价与均价条件"},
     {"time":"10:00–11:30", "stage":"上午盯盘", "action":"跟踪样本与候选、指数、板块和异动；10:30运行小时筛选"},
     {"time":"11:30–13:00", "stage":"午间休市", "action":"暂停报价扫描，保留上午快照；11:30小时筛选独立归档"},
     {"time":"13:00–14:45", "stage":"下午盯盘", "action":"恢复报价与异动扫描；14:00运行小时筛选"},
@@ -74,7 +74,7 @@ class IntradayMonitor:
                 parsed.append(symbol(token))
             except ValueError:
                 logging.getLogger("pulse.monitor").warning("忽略无效监控代码: %s", token)
-        self.codes = tuple(dict.fromkeys(parsed or SAMPLE))[:60]
+        self.codes = tuple(dict.fromkeys(parsed or SAMPLE))[:120]
         self.last = None
         self.running = False
         self.next_scan = 0.0
@@ -100,7 +100,7 @@ class IntradayMonitor:
             row = {**row, "auction": {**auction, "feed": feed}}
         return {"enabled":self.enabled, "running":self.running, "timezone":"Asia/Shanghai",
                 "planned_start":"交易日09:15", "quote_interval_s":8, "sector_interval_s":90,
-                "scope":"固定样本 + 当日已生成的开盘/尾盘候选，最多60只；手机本地自选不会自动同步到云端",
+                "scope":"固定样本 + 当日已生成的开盘/尾盘候选，最多120只；手机本地自选不会自动同步到云端",
                 "configured_codes":list(self.codes), "state":row, "schedule":SCHEDULE,
                 "auction_fields":{"indicative_price":None,"matched_volume":None,"unmatched_volume":None},
                 "auction_permission":permission,
@@ -138,7 +138,7 @@ class IntradayMonitor:
             history = self.cache.history(f"live:session:{kind}", 1)
             if history and history[0][0] == day:
                 codes.extend(r["code"] for r in (history[0][1].get("ranking") or {}).get("items", []))
-        codes = tuple(dict.fromkeys(codes))[:60]
+        codes = tuple(dict.fromkeys(codes))[:120]
         jobs = [self.market.quotes("live", codes, clock), self.market.quotes("live", tuple(INDICES), clock)]
         if phase == "open_auction" and self.auction_feed:
             jobs.append(self.auction_feed.snapshot(codes, current))

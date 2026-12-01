@@ -53,6 +53,8 @@ Period = Literal["m1", "m5", "m15", "m30", "m60", "day", "week", "month"]
 Pool = Literal["up", "down", "broken", "yesterday"]
 Session = Literal["open", "tail"]
 DEFAULT_CODES = ("sh601138", "sz300750", "sz002594", "sh688256", "sh600519", "sz000001")
+WATCH_SYMBOL_LIMIT = 120
+WATCH_LIST_LIMIT = WATCH_SYMBOL_LIMIT * 10
 
 
 class Market:
@@ -137,21 +139,28 @@ class Market:
         rows = []
         history_entries = []
         t = datetime.fromisoformat(clock["time"])
+        age_by_stamp: dict[str, float] = {}
+        latest_day = clock["latest_day"]
+        active = clock["active"]
+        is_live = mode == "live"
         for raw in payload["data"]:
             row = raw.copy()
             stamp = row["market_time"]
             stale = payload["is_stale"] or row.get("is_stale", False) or row["inactive"] or stamp is None or (
-                clock["latest_day"] is not None and stamp[:10] < clock["latest_day"])
-            if stamp and mode == "live":
-                age = (t - datetime.fromisoformat(stamp)).total_seconds()
-                if clock["active"]:
+                latest_day is not None and stamp[:10] < latest_day)
+            if stamp and is_live:
+                age = age_by_stamp.get(stamp)
+                if age is None:
+                    age = (t - datetime.fromisoformat(stamp)).total_seconds()
+                    age_by_stamp[stamp] = age
+                if active:
                     stale = stale or not -120 <= age <= 120
                 elif age < -120:
                     stale = True
             row["is_stale"] = stale
             if stamp and ("09:15" <= stamp[11:16] <= "09:25" or "14:57" <= stamp[11:16] <= "15:00"):
                 row["auction_book"] = release42.book_summary(row.get("book"))
-            if stamp and not stale and not payload["cached"] and clock["active"] and row["code"] not in live.INDICES:
+            if stamp and not stale and not payload["cached"] and active and row["code"] not in live.INDICES:
                 compact = {k: v for k, v in row.items() if k != "book"}
                 history_entries.append((f'{mode}:quote:{row["code"]}', stamp, compact, 300))
             rows.append(row)
@@ -159,7 +168,7 @@ class Market:
             self.cache.record_many(history_entries)
             prefix = f"{mode}:quote:"
             for hkey, _, _, _ in history_entries:
-                self.cache.track_prefix(prefix, hkey, 800)
+                self.cache.track_prefix(prefix, hkey, 1200)
         return {**payload, "data":rows, "is_stale":payload["is_stale"] or all(r["is_stale"] for r in rows)}
 
     async def bars(self, mode, code, period, adjust, count):
@@ -290,6 +299,16 @@ class Market:
             result = {**base,"checked":len(candidates)}
             packet = await self.quotes(mode, tuple(r["code"] for r in candidates), clock)
             quotes = {q["code"]:q for q in packet["data"] or []}
+            tail_histories = (
+                self.cache.history_window(
+                    [f'live:quote:{r["code"]}' for r in candidates if r["code"] in quotes],
+                    f"{today}T14:45",
+                    f"{today}T14:57",
+                    40,
+                )
+                if session == "tail" and mode != "demo"
+                else {}
+            )
             items, waiting = [], 0
             for row in candidates:
                 q = quotes.get(row["code"])
@@ -301,7 +320,7 @@ class Market:
                         previous = {"price":q["price"]/1.003,"amount":q["amount"]-4e6,
                                     "market_time":(datetime.fromisoformat(q["market_time"])-timedelta(seconds=60)).isoformat()}
                     else:
-                        history = self.cache.history(f'live:quote:{q["code"]}', 100)
+                        history = tail_histories.get(f'live:quote:{q["code"]}', ())
                         previous = prior_tail(history,q["market_time"])
                 pick, wait_for_sample = rank_candidate(session,q,row,clock["time"],previous,mode=="demo")
                 if pick:
@@ -362,8 +381,8 @@ class Market:
         ordered = [r["code"] for r in candidates]
         # Limit the daily-bar requests and individual fund history to a clearly disclosed sample.
         bars = {}
-        for offset in range(0, len(ordered), 3):
-            batch = ordered[offset:offset+3]
+        for offset in range(0, len(ordered), 6):
+            batch = ordered[offset:offset+6]
             out = await asyncio.gather(*(self.get(mode, "kline", 900, c, "day", "qfq", 32) for c in batch))
             for c, p in zip(batch,out):
                 if p["data"] and not p["is_stale"]:
@@ -388,31 +407,37 @@ class Market:
         clock = await self.clock(mode)
         day = clock["latest_day"]
         samples = []
-        for code in codes:
-            series = self.tail_samples(mode, f"quote:{code}", day)
-            if len(series)<2:
-                continue
-            start, latest = series[0][1], series[-1][1]
-            if not start.get("price") or start["price"] <= 0:
-                continue
-            move = round((latest["price"]/start["price"]-1)*100, 2)
-            amount = latest["amount"]-start["amount"] if None not in (start["amount"],latest["amount"]) else None
-            samples.append({"code":code, "name":latest["name"], "move":move, "amount":amount, "pct":latest["pct"],
-                            "from":series[0][0], "to":series[-1][0],
-                            "heat":weighted({"尾段价格变化":clip(50+move*20),
-                                "尾段成交额占比":clip(100*amount/latest["amount"]*3) if amount is not None and latest["amount"] else None},
-                                (65,35),minimum=.65)})
         sectors = []
-        for kind in ("industry","concept","region"):
-            ranks = self.tail_samples(mode, f"ranks:{kind}:today:inflow", day)
-            if len(ranks)<2:
-                continue
-            start = {r["code"]:r for r in ranks[0][1]}
-            for latest in ranks[-1][1][:3]:
-                old = start.get(latest["code"])
-                if old:
-                    sectors.append({"name":latest["name"],"kind":kind,"change":latest["main_net"]-old["main_net"],
-                                    "rank_delta":old["rank"]-latest["rank"],"leader":latest["leader"],"leader_code":latest.get("leader_code")})
+        if day:
+            start_at = day if mode == "demo" else f"{day}T14:45"
+            end_at = f"{day}\uffff" if mode == "demo" else f"{day}T15:00\uffff"
+            quote_bounds = self.cache.history_bounds([f"{mode}:quote:{code}" for code in codes], start_at, end_at)
+            for code in codes:
+                pair = quote_bounds.get(f"{mode}:quote:{code}")
+                if not pair:
+                    continue
+                (from_at, start), (to_at, latest) = pair
+                if not start.get("price") or start["price"] <= 0:
+                    continue
+                move = round((latest["price"]/start["price"]-1)*100, 2)
+                amount = latest["amount"]-start["amount"] if None not in (start["amount"],latest["amount"]) else None
+                samples.append({"code":code, "name":latest["name"], "move":move, "amount":amount, "pct":latest["pct"],
+                                "from":from_at, "to":to_at,
+                                "heat":weighted({"尾段价格变化":clip(50+move*20),
+                                    "尾段成交额占比":clip(100*amount/latest["amount"]*3) if amount is not None and latest["amount"] else None},
+                                    (65,35),minimum=.65)})
+            rank_keys = [f"{mode}:ranks:{kind}:today:inflow" for kind in ("industry","concept","region")]
+            rank_bounds = self.cache.history_bounds(rank_keys, start_at, end_at)
+            for kind in ("industry","concept","region"):
+                pair = rank_bounds.get(f"{mode}:ranks:{kind}:today:inflow")
+                if not pair:
+                    continue
+                start = {r["code"]:r for r in pair[0][1]}
+                for latest in pair[1][1][:3]:
+                    old = start.get(latest["code"])
+                    if old:
+                        sectors.append({"name":latest["name"],"kind":kind,"change":latest["main_net"]-old["main_net"],
+                                        "rank_delta":old["rank"]-latest["rank"],"leader":latest["leader"],"leader_code":latest.get("leader_code")})
         return self.local(mode, {"window":clock["tail"],"phase":clock["phase"],"day":day,"items":samples,
                                  "sectors":sectors,"auction":{"match_price":None,"matched_volume":None,"unmatched_volume":None}},
                           "尾盘报价与板块快照")
@@ -461,13 +486,15 @@ class Market:
             loop_time = asyncio.get_running_loop().time()
             quote_rows_data = current["data"] or []
             quotes_by_code = {q["code"]: q for q in quote_rows_data}
+            active_keys = [f'{mode}:quote:{r["code"]}' for r in quote_rows_data if not r["is_stale"] and r["market_time"]]
+            quote_histories = self.cache.history_many(active_keys, 3) if active_keys else {}
             for row in quote_rows_data:
                 t = row["market_time"]
                 if row["is_stale"] or not t:
                     continue
                 code = row["code"]
                 k = f"{mode}:quote:{code}"
-                old = next((r for stamp,r in self.cache.history(k,3) if stamp < t and stamp[:10]==t[:10]), None)
+                old = next((r for stamp,r in quote_histories.get(k, ()) if stamp < t and stamp[:10]==t[:10]), None)
                 signals = quote_signals(old,row,pct,turnover,rapid,volume,clock["tail"])
                 daily = self.cache.lookup(f"{mode}:kline:{code}:day:qfq:120")
                 if daily and daily[0]>loop_time and daily[1].get("data") and old:
@@ -517,7 +544,7 @@ class Market:
         return self.local(mode,[r for _,r in recent[:100]],"Pulse 预警规则")
 
 
-def codes_from(value, limit=60, max_length=900):
+def codes_from(value, limit=WATCH_SYMBOL_LIMIT, max_length=WATCH_LIST_LIMIT):
     if len(value) > max_length:
         raise ValueError("股票代码列表过长")
     values = [x for x in value.split(",") if x.strip()]
@@ -533,7 +560,7 @@ def checked(code):
         raise HTTPException(422,str(exc)) from exc
 
 
-def parse_codes(value, limit=60, max_length=900):
+def parse_codes(value, limit=WATCH_SYMBOL_LIMIT, max_length=WATCH_LIST_LIMIT):
     try:
         return codes_from(value, limit, max_length)
     except ValueError as exc:
@@ -780,11 +807,11 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
         return svc(req).local(mode, data, "交易公开信息与市场形态")
 
     @api.get("/api/strategy/hot-money-sim")
-    async def hot_money_sim(req: Request, mode: Mode = "live", codes: str = Query("", max_length=240)):
+    async def hot_money_sim(req: Request, mode: Mode = "live", codes: str = Query("", max_length=600)):
         if mode == "demo":
             return svc(req).local(mode, None, "Pulse 风格模拟", "切换到真实数据模式")
         current, phase = await advanced_clock(req)
-        data = await req.app.state.hot_money.report(current, phase in {"morning", "afternoon"}, parse_codes(codes, 20))
+        data = await req.app.state.hot_money.report(current, phase in {"morning", "afternoon"}, parse_codes(codes, 50, 600))
         return svc(req).local(mode, data, "Pulse 规则回放")
 
     @api.get("/api/strategy/pulse-v4")
@@ -884,11 +911,11 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
         return await svc(req).get(mode,"announcements",600,checked(code))
 
     @api.get("/api/tail")
-    async def tail(req:Request,mode:Mode="live",codes:str=Query(default=",".join(DEFAULT_CODES),max_length=700)):
+    async def tail(req:Request,mode:Mode="live",codes:str=Query(default=",".join(DEFAULT_CODES),max_length=WATCH_LIST_LIMIT)):
         return await svc(req).tail(mode,parse_codes(codes))
 
     @api.get("/api/alerts")
-    async def alerts(req:Request,mode:Mode="live",codes:str=Query(default=",".join(DEFAULT_CODES),max_length=700),
+    async def alerts(req:Request,mode:Mode="live",codes:str=Query(default=",".join(DEFAULT_CODES),max_length=WATCH_LIST_LIMIT),
                      client:str=Query("default",pattern=r"^[a-zA-Z0-9_-]{1,64}$"),pct:float=Query(3,ge=.1,le=50),
                      turnover:float=Query(5,ge=.1,le=100),rapid:float=Query(1,ge=.1,le=25),
                      volume:float=Query(2.5,ge=1,le=100),kind:Kind="industry"):

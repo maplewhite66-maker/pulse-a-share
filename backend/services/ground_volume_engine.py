@@ -312,13 +312,31 @@ def backtest(f):
 def ranking_score(history, flow, chip):
     clip = lambda value: min(1.0, max(0.0, float(value)))
     five = history["horizons"]["5"]
-    win = 35 * clip(five["win_rate"] / 100)
-    mean = clip(five["mean_return"] / 5)
-    payoff = clip(five["payoff_ratio"] / 3) if five["payoff_ratio"] is not None else 0
+    three = history["horizons"]["3"]
+    samples = five["samples"]
+    wins = five["win_rate"] / 100 * samples
+    shrunk_win = (wins + 1.5) / (samples + 3.0)
+    confidence = min(1.0, samples / 8.0)
+    win = 35 * clip(0.75 * shrunk_win + 0.25 * (five["win_rate"] / 100) * confidence)
+    t3_mean = clip((three["mean_return"] or 0) / 3) if three["mean_return"] is not None else 0
+    mean = 0.75 * clip(five["mean_return"] / 5) + 0.25 * t3_mean
+    payoff = clip(five["payoff_ratio"] / 3) if five["payoff_ratio"] is not None else (0.75 if five["win_rate"] == 100 else 0)
     reward = 35 * (.6 * mean + .4 * payoff)
     funds = 20 * (.5 * clip(flow / FLOW_LIMIT) + .5 * clip(1 - chip / 15))
     defense = 10 * clip(1 - history["max_drawdown"] / 12)
     return {"win": win, "reward": reward, "funds_chips": funds, "defense": defense}
+
+
+def kelly_position_cap(history):
+    five = history["horizons"]["5"]
+    samples = five["samples"]
+    p = (five["win_rate"] / 100 * samples + 1.5) / (samples + 3.0)
+    b = min(4.0, max(0.6, five["payoff_ratio"] if five["payoff_ratio"] is not None else (2.0 if five["win_rate"] >= 80 else 1.0)))
+    half_kelly = max(0.0, (p - (1.0 - p) / b) * 0.5)
+    confidence = min(1.0, 0.4 + 0.6 * (samples / 10.0))
+    dd_scale = max(0.5, 1.0 - (history["max_drawdown"] or 0) / 30.0)
+    sized = round(half_kelly * 100 * confidence * dd_scale)
+    return max(6, min(RISK_CAP_PCT, sized if sized > 0 else 6))
 
 
 def candidate(record, sessions, as_of, slot):
@@ -379,7 +397,7 @@ def candidate(record, sessions, as_of, slot):
         "max_drawdown": history["max_drawdown"], "score": round(sum(parts.values()), 8),
         "score_parts": parts, "signals": tags, "support": round(float(f["support"][-1]), 2),
         "entry": [entry_low, price], "s1": round(price * 1.03, 2), "s2": round(price * 1.06, 2),
-        "stop": stop, "max_position_pct": RISK_CAP_PCT,
+        "stop": stop, "max_position_pct": kelly_position_cap(history),
     }, None
 
 

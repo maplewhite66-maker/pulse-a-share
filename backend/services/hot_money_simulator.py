@@ -425,6 +425,6 @@ class HotMoneySimulator:
         rows.sort(key=lambda row: (row["code"] not in requested, not row["styles"],
                                    -(finite(row.get("amount")) or 0), row["code"]))
         return {"status": "available" if self.cache else "waiting", "backtest": self.cache,
-                "styles": [empty_metric(key) for key in STYLES], "quotes": [price_signal(row, current) for row in rows[:150]],
+                "styles": [empty_metric(key) for key in STYLES], "quotes": [price_signal(row, current) for row in rows[:240]],
                 "market_open": continuous, "day": current.date().isoformat(), "generated_at": current.isoformat(),
                 "history_note": history_error, "live_note": (live_error or "等待符合时效的授权报价") if not rows else None}

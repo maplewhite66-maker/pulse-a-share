@@ -30,7 +30,7 @@ def fresh(stamp, current, seconds):
 def shortlist(session, rows, current, demo=False):
     candidates = []
     for row in rows:
-        pct, amount = row.get("pct"), row.get("amount")
+        pct, amount, turnover = row.get("pct"), row.get("amount"), row.get("turnover")
         if not row.get("name") or RISK_NAME.search(row["name"].strip()):
             continue
         if not demo and not fresh(row.get("market_time"), current, 1800):
@@ -39,11 +39,13 @@ def shortlist(session, rows, current, demo=False):
             continue
         if pct is None or not -.5 <= pct <= 8 or not amount or amount < 3e7:
             continue
+        if not demo and turnover is not None and turnover > 35:
+            continue
         if session == "tail" and (row.get("main_net") or 0) <= 0:
             continue
         candidates.append(row)
     metric = "amount" if session == "open" else "main_net"
-    return sorted(candidates, key=lambda row: (-(row.get(metric) or 0), row["code"]))[:32]
+    return sorted(candidates, key=lambda row: (-(row.get(metric) or 0), row["code"]))[:48]
 
 
 def prior_tail(rows, current):
@@ -54,6 +56,17 @@ def prior_tail(rows, current):
         if 20 <= age <= 300 and (row.get("amount") or 0) > 0 and (row.get("price") or 0) > 0:
             return row
     return None
+
+
+def _book_support(book):
+    if not isinstance(book, list) or len(book) != 5:
+        return None
+    bids = [r.get("bid_lots") for r in book if isinstance(r, dict)]
+    asks = [r.get("ask_lots") for r in book if isinstance(r, dict)]
+    if len(bids) != 5 or len(asks) != 5 or any(v is None or v < 0 for v in bids + asks):
+        return None
+    total = sum(bids) + sum(asks)
+    return (sum(bids) - sum(asks)) / total if total > 0 else None
 
 
 def rank_candidate(session, quote, context, current, previous=None, demo=False):
@@ -70,24 +83,43 @@ def rank_candidate(session, quote, context, current, previous=None, demo=False):
             or amount < floor or ratio < volume or opening <= 0 or price < opening
             or RISK_NAME.search(quote["name"].strip())):
         return None, False
+    turnover = quote.get("turnover")
+    if not demo and turnover is not None and turnover > 35:
+        return None, False
+    high, low = quote.get("high"), quote.get("low")
+    if high is not None and low is not None and high > low > 0:
+        if (high / opening - 1) > .03 and (high - price) / (high - low) > .55:
+            return None, False
+    shares = quote.get("volume")
+    if not demo and shares and shares > 0 and amount > 0:
+        vwap = amount / shares
+        if .85 * price <= vwap <= 1.15 * price and price < vwap * .998:
+            return None, False
     amount_delta = tail_move = None
     if session == "tail":
         if not previous:
             return None, True
         tail_move = (price / previous["price"] - 1) * 100
         amount_delta = amount - previous["amount"]
-        if tail_move < .12 or amount_delta < 2e6:
+        if not .12 <= tail_move <= 3.2 or amount_delta < 2e6:
             return None, False
 
     def part(label, score, weight):
         return {"label":label,"score":round(min(100, max(0, score)),1),"weight":weight}
 
+    obi = _book_support(quote.get("book"))
+    depth_bonus = 50 + obi * 50 if obi is not None else 55
+    sweet_pct = 100 - max(0.0, abs(pct - 2.9) - 1.1) * 22
     if session == "open":
-        parts = [part("涨幅强度", pct/5*100, 30),part("量比", ratio/3*100, 30),
-                 part("成交额", amount/5e8*100, 25),part("高于开盘价", (price/opening-1)*10000, 15)]
+        flow_net = context.get("main_net")
+        flow_score = 50 + min(50, max(-35, (flow_net / 5e7) * 25)) if flow_net is not None else depth_bonus
+        parts = [part("涨幅甜区", sweet_pct, 28), part("量比承接", ratio/3*100, 27),
+                 part("成交额与深度", 0.7 * min(100, amount/5e8*100) + 0.3 * flow_score, 25),
+                 part("日内站稳开盘", min(100, (price/opening-1)*4000 + (15 if obi and obi > .1 else 0)), 20)]
     else:
-        parts = [part("尾盘价格变化", tail_move/.7*100, 40),part("尾盘成交额增量", amount_delta/3e7*100, 25),
-                 part("主力净额", context["main_net"]/8e7*100, 20),part("量比", ratio/3*100, 15)]
+        sweet_tail = 100 - max(0.0, tail_move - 1.2) * 25 if tail_move >= .35 else tail_move / .35 * 85
+        parts = [part("尾盘协同抬升", sweet_tail, 35), part("尾盘成交增量", amount_delta/3e7*100, 25),
+                 part("主力净流入", context["main_net"]/8e7*100, 25), part("量比与盘口", 0.7 * min(100, ratio/3*100) + 0.3 * depth_bonus, 15)]
     entry_cap = math.floor(price * 100.3 + 1e-8) / 100
     invalid_below = max(opening, previous["price"]) if session == "tail" else opening
     return {"entry_ref":price,"entry_cap":entry_cap,"invalid_below":invalid_below,"code":quote["code"], "name":quote["name"], "price":price, "pct":pct, "amount":amount,
@@ -171,8 +203,9 @@ class SessionJournal:
                         "market_time":q["market_time"],"invalid_below":idea["invalid_below"],"score":idea["score"]})
                 if not candidates and hm < "15:10":
                     return
+                candidates.sort(key=lambda item: (-item["score"], item["code"]))
             self.cache.record("live:session:close", day, {"at":current.isoformat(timespec="seconds"),
-                "statuses":statuses,"checked":len(tail),"items":candidates[:5]}, keep=40)
+                "statuses":statuses,"checked":len(tail),"items":candidates[:10]}, keep=40)
 
     async def loop(self):
         while True:

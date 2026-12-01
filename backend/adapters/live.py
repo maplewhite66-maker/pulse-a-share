@@ -57,25 +57,41 @@ def number(value, multiplier=1):
     return result if math.isfinite(result) else None
 
 
+QUOTE_RE = re.compile(r'v_([a-z]{2}[0-9]{6})="([^"]*)"')
+QUOTE_FIELDS = (
+    ("price", 3, 1), ("previous_close", 4, 1), ("open", 5, 1), ("change", 31, 1),
+    ("pct", 32, 1), ("high", 33, 1), ("low", 34, 1), ("volume", 36, 100),
+    ("amount", 37, 10000), ("turnover", 38, 1), ("amplitude", 43, 1),
+    ("float_cap", 44, 10**8), ("market_cap", 45, 10**8), ("vol_ratio", 49, 1),
+)
+
+
 def market_stamp(raw):
+    if len(raw) != 14 or not raw.isdigit():
+        return None
     try:
-        return datetime.strptime(raw, "%Y%m%d%H%M%S").replace(tzinfo=SH).isoformat()
+        datetime(int(raw[:4]), int(raw[4:6]), int(raw[6:8]), int(raw[8:10]), int(raw[10:12]), int(raw[12:14]))
     except ValueError:
         return None
+    return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}T{raw[8:10]}:{raw[10:12]}:{raw[12:14]}+08:00"
 
 
 def quote_rows(raw, requested):
-    fields = {"price": (3, 1), "previous_close": (4, 1), "open": (5, 1), "change": (31, 1),
-              "pct": (32, 1), "high": (33, 1), "low": (34, 1), "volume": (36, 100),
-              "amount": (37, 10000), "turnover": (38, 1), "amplitude": (43, 1),
-              "float_cap": (44, 10**8), "market_cap": (45, 10**8), "vol_ratio": (49, 1)}
+    wanted = set(requested)
     rows = {}
-    for code, values in re.findall(r'v_([a-z]{2}[0-9]{6})="([^"]*)"', raw):
-        f = values.split("~")
-        if code not in requested or len(f) < 53 or f[2] != code[2:] or not f[1]:
+    stamps = {}
+    for code, values in QUOTE_RE.findall(raw):
+        if code not in wanted:
             continue
-        row = {"code": code, "name": f[1], "market_time": market_stamp(f[30])}
-        row.update({name: number(f[i], scale) for name, (i, scale) in fields.items()})
+        f = values.split("~")
+        if len(f) < 53 or f[2] != code[2:] or not f[1]:
+            continue
+        raw_stamp = f[30]
+        if raw_stamp not in stamps:
+            stamps[raw_stamp] = market_stamp(raw_stamp)
+        row = {"code": code, "name": f[1], "market_time": stamps[raw_stamp]}
+        for name, i, scale in QUOTE_FIELDS:
+            row[name] = number(f[i], scale)
         if row["price"] is None or row["price"] <= 0:
             continue
         row["inactive"] = row["amount"] == 0 and row["price"] == row["previous_close"]

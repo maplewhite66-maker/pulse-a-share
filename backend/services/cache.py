@@ -169,6 +169,62 @@ class Cache:
         ).fetchall()
         return {at: json.loads(data) for at, data in rows}
 
+    def history_many(self, keys, limit=3):
+        keys = tuple(dict.fromkeys(keys))
+        if not keys:
+            return {}
+        marks = ",".join("?" for _ in keys)
+        rows = self.db.execute(
+            f"SELECT key, at, payload FROM ("
+            f"SELECT key, at, payload, ROW_NUMBER() OVER (PARTITION BY key ORDER BY at DESC) AS rn "
+            f"FROM history WHERE key IN ({marks})"
+            f") WHERE rn <= ? ORDER BY key, at DESC",
+            (*keys, limit),
+        ).fetchall()
+        out: dict[str, list[tuple[str, object]]] = {}
+        for key, at, data in rows:
+            out.setdefault(key, []).append((at, json.loads(data)))
+        return out
+
+    def history_window(self, keys, start_at, end_at, limit=60):
+        keys = tuple(dict.fromkeys(keys))
+        if not keys:
+            return {}
+        marks = ",".join("?" for _ in keys)
+        rows = self.db.execute(
+            f"SELECT key, at, payload FROM ("
+            f"SELECT key, at, payload, ROW_NUMBER() OVER (PARTITION BY key ORDER BY at DESC) AS rn "
+            f"FROM history WHERE key IN ({marks}) AND at >= ? AND at <= ?"
+            f") WHERE rn <= ? ORDER BY key, at DESC",
+            (*keys, start_at, end_at, limit),
+        ).fetchall()
+        out: dict[str, list[tuple[str, object]]] = {}
+        for key, at, data in rows:
+            out.setdefault(key, []).append((at, json.loads(data)))
+        return out
+
+    def history_bounds(self, keys, start_at, end_at):
+        """Return earliest and latest history entry per key within [start_at, end_at] in one query."""
+        keys = tuple(dict.fromkeys(keys))
+        if not keys:
+            return {}
+        marks = ",".join("?" for _ in keys)
+        rows = self.db.execute(
+            f"SELECT key, at, payload, rn_asc, rn_desc FROM ("
+            f"SELECT key, at, payload, "
+            f"ROW_NUMBER() OVER (PARTITION BY key ORDER BY at ASC) AS rn_asc, "
+            f"ROW_NUMBER() OVER (PARTITION BY key ORDER BY at DESC) AS rn_desc "
+            f"FROM history WHERE key IN ({marks}) AND at >= ? AND at <= ?"
+            f") WHERE rn_asc = 1 OR rn_desc = 1 ORDER BY key, at ASC",
+            (*keys, start_at, end_at),
+        ).fetchall()
+        grouped: dict[str, list[tuple[str, object]]] = {}
+        for key, at, data, rn_asc, rn_desc in rows:
+            if rn_asc == 1 and rn_desc == 1:
+                continue
+            grouped.setdefault(key, []).append((at, json.loads(data)))
+        return {k: (v[0], v[-1]) for k, v in grouped.items() if len(v) >= 2}
+
     async def close(self):
         tasks = list(self.tasks.values())
         for task in tasks:

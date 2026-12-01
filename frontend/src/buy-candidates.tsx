@@ -77,7 +77,7 @@ export function BuyCandidates({mode,clock,visible,revision,watch,tracked,openCha
         </tbody></table></div>:<div className="empty">{day.close?'没有通过收盘价复核的候选。':'暂无次日观察名单。'}</div>}
       </>:<div className="empty">{history?.error??(history?'暂无真实候选档案，开盘后由云端服务自动采集。':'正在读取档案…')}</div>}
     </div>:<>
-    <div className="ideas-rule">{desc.rule} 排除 ST 和退市整理，每次最多用最新报价复核 32 只。</div>
+    <div className="ideas-rule">{desc.rule} 排除 ST、退市整理、长上影冲高回落及过度换手标的，每次最多用最新报价复核 48 只。</div>
     {data?.pool_source&&<div className="source">
       <span>初筛 {externalUrl(data.pool_url)?<a href={externalUrl(data.pool_url)} target="_blank" rel="noreferrer">{data.pool_source} ↗</a>:data.pool_source}</span>
       <span>行情 {timeText(data.pool_time)}</span>{data.pool_note&&<span>{data.pool_note}</span>}

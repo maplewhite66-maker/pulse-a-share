@@ -1,6 +1,6 @@
 import {useState} from 'react';
 import {fmt,percent,timeText,useFeed,useSaved,type Mode} from '../data';
-import {initialPaper,paperFill,type Account,type Quote} from '../style-paper';
+import {estimatePaperExit,initialPaper,paperFill,type Account,type Quote} from '../style-paper';
 
 type Walk={status:string;decay_pp?:number;stressed_return?:number;test_trades?:number};
 type WindowResult={trades:number;win_rate:number|null;mean_return:number|null;max_drawdown:number|null;unresolved:number};
@@ -16,9 +16,11 @@ export function HotMoneySimulator({mode,revision,openChart}:{mode:Mode;revision:
   const [message,setMessage]=useState('');
   const [accounts,setAccounts]=useSaved<Record<string,Account>>('pulse-v4-style-paper-v1',{});
   const account=accounts[style]??initialPaper;
-  const requested=account.positions.map(p=>p.code).sort().slice(0,20).join(',');
+  const requested=account.positions.map(p=>p.code).sort().slice(0,50).join(',');
   const feed=useFeed<Payload>('/api/strategy/hot-money-sim'+(requested?'?codes='+encodeURIComponent(requested):''),mode,5000,revision);
   const data=feed?.data, replay=data?.backtest;
+  const activeStyle=(replay?.results??data?.styles)?.find(r=>r.key===style);
+  const horizon=activeStyle?.exit_horizon??3;
   const byCode=new Map(data?.quotes.map(row=>[row.code,row]));
   const signals=data?.quotes.filter(row=>row.styles.includes(style))??[];
   function useQuote(quote:Signal,side:'buy'|'sell'){
@@ -52,14 +54,18 @@ export function HotMoneySimulator({mode,revision,openChart}:{mode:Mode;revision:
       <tbody>{signals.map(r=><tr key={r.code}><td><button className="plain" onClick={()=>openChart(r.code)}>{r.name}</button></td>
         <td>{fmt(r.price)} · {timeText(r.market_time)}</td><td><button className="btn" disabled={!r.entry_allowed||r.ask==null} onClick={()=>useQuote(r,'buy')}>模拟买入</button></td></tr>)}</tbody>
     </table></div>:<p className="research-foot">{data.live_note??'当前未出现该风格的入场信号。'}</p>}
-    {account.positions.length>0&&<div className="table-wrap"><table className="research-table"><thead><tr><th>模拟持仓</th><th>成本 / 股数</th><th>退出提示</th><th>操作</th></tr></thead>
+    {account.positions.length>0&&<div className="table-wrap"><table className="research-table"><thead><tr><th>模拟持仓</th><th>成本 / 股数</th><th>扣费净浮盈亏</th><th>退出提示</th><th>操作</th></tr></thead>
       <tbody>{account.positions.map(p=>{
         const quote=byCode.get(p.code);
         const canSell=Boolean(data.market_open&&quote?.bid&&quote.sell_shares>=p.shares&&data.day>p.day);
-        const movement=quote?.bid?quote.bid/p.entry-1:null;
+        const exitEst=estimatePaperExit(p,quote?.bid??null);
+        const netPct=exitEst?.pct??null;
         return <tr key={p.code}><td><button className="plain" onClick={()=>openChart(p.code)}>{p.name}</button></td>
-          <td>{fmt(p.entry)} / {p.shares}</td><td>{p.day>=data.day?'T+1 锁定':movement==null?'等待有效买一':
-            movement>=.03?'达到 +3% 模拟止盈观察线':movement<=-.025?'达到 −2.5% 模拟防守线':'可模拟退出'}</td>
+          <td>{fmt(p.entry)} / {p.shares}</td>
+          <td>{exitEst==null?'等待买一':`¥${fmt(exitEst.pnl)} (${percent(exitEst.pct*100)})`}</td>
+          <td>{p.day>=data.day?'T+1 锁定':netPct==null?'等待有效买一':
+            netPct>=.035?`达到 +3.5% 净止盈线（计划 T+${horizon}）`:netPct>=.015?`净浮盈达 +1.5%，建议上移保本（T+${horizon}）`:
+            netPct<=-.018?'触发 −1.8% 净止损防守线':`可模拟退出（计划 T+${horizon}）`}</td>
           <td><button className="btn" disabled={!canSell} onClick={()=>{if(quote)useQuote(quote,'sell')}}>模拟卖出</button></td></tr>
       })}</tbody></table></div>}
     </>:<p className="empty">{feed?.error??'正在读取风格档案…'}</p>}

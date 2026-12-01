@@ -199,7 +199,7 @@ class IdeaTests(unittest.TestCase):
             response = client.get("/api/stocks/quotes", params={"mode":"demo", "codes":long_form})
             self.assertEqual(response.status_code, 200)
             self.assertEqual([row["code"] for row in response.json()["data"]], codes)
-            self.assertEqual([len(batch) for batch in batches], [60, 60, 41])
+            self.assertEqual([len(batch) for batch in batches], [90, 90, 90, 51])
             self.assertEqual(client.get("/api/stocks/quotes", params={"mode":"demo", "codes":too_many}).status_code, 422)
 
             ws_base = "ws://127.0.0.1/ws/market?mode=demo&codes="

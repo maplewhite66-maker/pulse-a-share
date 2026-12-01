@@ -207,7 +207,7 @@ export function Screener({mode,watch,tracked,board,visible,revision,openChart,ad
       </fieldset>)}</div>
       <div className="research-bar screen-actions"><label>排序<select value={sort} onChange={e=>setSort(e.target.value as MetricKey)}>{metrics.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
         <label>顺序<select value={direction} onChange={e=>setDirection(e.target.value)}><option value="desc">从高到低</option><option value="asc">从低到高</option></select></label>
-        <label>条数<select value={limit} onChange={e=>setLimit(Number(e.target.value))}>{[30,50,100].map(n=><option key={n}>{n}</option>)}</select></label>
+        <label>条数<select value={limit} onChange={e=>setLimit(Number(e.target.value))}>{[30,50,100,200].map(n=><option key={n}>{n}</option>)}</select></label>
         <button className="btn research-primary" type="submit">运行筛选</button>
         {formError&&<span className="research-error" role="alert">{formError}</span>}
       </div>

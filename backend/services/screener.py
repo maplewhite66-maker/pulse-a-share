@@ -35,12 +35,12 @@ class ScreenRequest(BaseModel):
     scope: Literal["market", "watch", "board"] = "market"
     exchange: Literal["all", "sh", "sz", "bj"] = "all"
     board: str | None = Field(None, pattern=r"^BK[0-9]{4}$")
-    codes: list[Annotated[str, Field(max_length=12)]] = Field(default_factory=list, max_length=60)
+    codes: list[Annotated[str, Field(max_length=12)]] = Field(default_factory=list, max_length=120)
     exclude_risk: bool = True
     ranges: list[Range] = Field(default_factory=list, max_length=7)
     sort_by: Metric = "pct"
     direction: Literal["desc", "asc"] = "desc"
-    limit: int = Field(50, ge=1, le=100)
+    limit: int = Field(50, ge=1, le=200)
 
     @model_validator(mode="after")
     def validate_scope(self):

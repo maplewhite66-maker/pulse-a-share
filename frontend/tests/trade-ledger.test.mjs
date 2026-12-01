@@ -60,6 +60,10 @@ test('workspace backup validator rejects null rule items and oversized plans wit
   };
   assert.equal(validateWorkspaceBackup(valid,'2026-11-11'),valid);
   assert.throws(()=>validateWorkspaceBackup({...valid,rules:[null]},'2026-11-11'),/备份结构或数量无效/);
-  const tooManyPlans=Object.fromEntries(Array.from({length:301},(_,i)=>[`live:sh60${String(i).padStart(4,'0')}`,emptyPlan]));
+  const plans500=Object.fromEntries(Array.from({length:500},(_,i)=>[`live:sh60${String(i).padStart(4,'0')}`,emptyPlan]));
+  assert.equal(validateWorkspaceBackup({...valid,plans:plans500},'2026-11-11').plans,plans500);
+  const tooManyPlans=Object.fromEntries(Array.from({length:501},(_,i)=>[`live:sh60${String(i).padStart(4,'0')}`,emptyPlan]));
   assert.throws(()=>validateWorkspaceBackup({...valid,plans:tooManyPlans},'2026-11-11'),/备份结构或数量无效/);
+  const tooManyWatch=Array.from({length:121},(_,i)=>`sh60${String(i).padStart(4,'0')}`);
+  assert.throws(()=>validateWorkspaceBackup({...valid,watch:tooManyWatch},'2026-11-11'),/备份结构或数量无效/);
 });

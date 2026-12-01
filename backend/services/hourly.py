@@ -18,7 +18,7 @@ KEY = "live:hourly:v1"
 THRESHOLD = .80
 MIN_TRADES = 30
 LOOKBACK = 100
-MAX_STOCKS = 20
+MAX_STOCKS = 32
 SLIPPAGE = .001
 FEE = .0005
 ENTRY_UP = 1.005
@@ -54,8 +54,10 @@ def signal(day, previous, slot):
     price = last["close"]
     vwap = sum(row["amount"] for row in bars) / volume
     change = price / previous["15:00"]["close"] - 1
+    span = last["high"] - last["low"]
     if (not .003 <= change <= .05 or price <= max(bars[0]["open"], vwap, last["open"])
-            or last["volume"] < bars[-2]["volume"] * .8):
+            or last["volume"] < bars[-2]["volume"] * .8
+            or (span > 0 and (last["high"] - price) / span > .60)):
         return None
     return {"signal_price": price, "signal_change": change, "vwap": vwap,
             "entry_floor": math.ceil(price * ENTRY_DOWN * 100 - 1e-8) / 100,
@@ -105,11 +107,12 @@ def evaluate(days, sessions, slot):
     coverage = known / LOOKBACK
     exit_coverage = (filled - unresolved) / filled if filled else 0
     rate = wins / filled if filled else None
+    mean_net = sum(returns) / len(returns) if returns else None
     return {"wins": wins, "samples": filled, "historical_signals": signals, "unresolved": unresolved,
             "win_rate": rate, "wilson_lower": wilson(wins, filled), "coverage": coverage,
-            "covered_days": known, "mean_net": sum(returns) / len(returns) if returns else None,
+            "covered_days": known, "mean_net": mean_net,
             "eligible": (filled >= MIN_TRADES and coverage >= MIN_COVERAGE and exit_coverage >= MIN_COVERAGE
-                         and wins * 5 > filled * 4)}
+                         and wins * 5 > filled * 4 and mean_net is not None and mean_net > 0)}
 
 
 def allowed_stock(row):
@@ -201,8 +204,8 @@ class HourlyScanner:
                 continue
             valid_candidates.append((row, quote))
         histories = {}
-        for offset in range(0, len(valid_candidates), 4):
-            batch = valid_candidates[offset:offset+4]
+        for offset in range(0, len(valid_candidates), 8):
+            batch = valid_candidates[offset:offset+8]
             fetched = await asyncio.gather(*(self.market.get("live", "hourly_bars", 45, row["code"]) for row, _ in batch))
             for (row, _), history in zip(batch, fetched):
                 histories[row["code"]] = history
@@ -231,7 +234,7 @@ class HourlyScanner:
                 checks.append({**observation, "reason": reason})
                 continue
             items.append(observation)
-        items.sort(key=lambda item: (-item["wilson_lower"], -item["samples"], item["code"]))
+        items.sort(key=lambda item: (-item["wilson_lower"], -(item["mean_net"] or 0), -item["samples"], item["code"]))
         return {**base, "items": items, "checks": checks, "checked": len(candidates), "diagnostics": dict(counters),
                 "backtest_from": sessions[1], "backtest_to": sessions[-2],
                 "status": "ready" if items else "empty" if counters["available"] else "unavailable",

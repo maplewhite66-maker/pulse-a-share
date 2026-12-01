@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {initialPaper,paperFill} from '../src/style-paper.ts';
+import {estimatePaperExit,initialPaper,paperFill} from '../src/style-paper.ts';
 
 test('simulated order obeys depth, position budget, quote freshness and T+1',()=>{
   const first='2026-11-20', next='2026-11-23';
@@ -16,8 +16,10 @@ test('simulated order obeys depth, position budget, quote freshness and T+1',()=
   const exit={...quote,day:next,market_time:next+'T09:45:00+08:00',bid:10.5};
   const marks=Date.parse(exit.market_time);
   assert.match(paperFill(firstFill,{...exit,sell_shares:100},'sell',next,true,marks).error,/深度/);
+  const est=estimatePaperExit(firstFill.positions[0],exit.bid);
   const closed=paperFill(firstFill,exit,'sell',next,true,marks).account;
   assert.equal(closed.positions.length,0);
   assert.ok(closed.realized>0);
+  assert.ok(est && Math.abs(est.pnl-closed.realized)<1e-6);
   assert.equal(initialPaper.cash,1_000_000);
 });
