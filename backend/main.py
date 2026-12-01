@@ -561,7 +561,7 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
                 app.state.market, ground_volume_root if ground_volume_root is not None else os.getenv("PULSE_GROUND_VOLUME_DIR")
             )
             inputs = StrategyInputs(strategy_root if strategy_root is not None else os.getenv("PULSE_ADVANCED_DATA_DIR"))
-            app.state.sector_live = SectorLiveFlow(app.state.market, enabled=os.getenv("PULSE_SECTOR_FLOW") == "1", inputs=inputs)
+            app.state.sector_live = SectorLiveFlow(app.state.market, enabled=os.getenv("PULSE_SECTOR_FLOW",os.getenv("PULSE_SCHEDULER","0")) == "1", inputs=inputs)
             app.state.capital_profiler = CapitalProfiler(app.state.market, inputs)
             app.state.hot_money = HotMoneySimulator(inputs)
             app.state.pulse_v4 = PulseV4Strategy(app.state.sector_live, app.state.hot_money, app.state.ground_volume)
