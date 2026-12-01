@@ -34,7 +34,8 @@ export function DailyLhbPoster({mode,revision,openChart}:{mode:Mode;revision:num
   const archived=useFeed<ResponseData>(day?'/api/reports/daily-lhb?day='+encodeURIComponent(day):null,mode,0,revision);
   const packet=day?archived:latest;
   const data=packet?.data, report=data?.report;
-  const src=report?'/api/reports/daily-lhb/'+report.day+'.svg?rv='+encodeURIComponent(report.revision):'';
+  const src=report?'/api/reports/daily-lhb/'+encodeURIComponent(report.day)+'.svg?rv='+encodeURIComponent(report.revision):'';
+  const sourceHref=report?externalUrl(report.source_url):undefined;
   async function downloadPng(){
     if(!report||!src||exporting)return;
     setExporting(true);setFeedback('');
@@ -57,7 +58,7 @@ export function DailyLhbPoster({mode,revision,openChart}:{mode:Mode;revision:num
       </select></label>
       {report&&<><button type="button" className="btn research-primary" disabled={exporting} onClick={()=>void downloadPng()}>{exporting?'正在导出…':'下载 PNG'}</button>
         <a className="btn" href={src} download={'PULSE-游资龙虎榜-'+report.day+'.svg'}>下载 SVG</a>
-        <a href={externalUrl(report.source_url)} target="_blank" rel="noreferrer">披露来源 ↗</a></>}
+        {sourceHref&&<a href={sourceHref} target="_blank" rel="noreferrer">披露来源 ↗</a>}</>}
     </div>
     {feedback&&<p className="research-foot" role="status">{feedback}</p>}
     {!report?<p className="empty" role="status">{packet?.error??data?.message??(data?(day?'该日期暂无龙虎榜归档。':data.enabled?'暂无可核对的龙虎榜归档。':'当前环境的龙虎榜定时任务未开启。'):'正在读取龙虎榜…')}</p>:<>

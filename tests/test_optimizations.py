@@ -257,5 +257,133 @@ class BackendReliabilityAndPerformanceTests(unittest.IsolatedAsyncioTestCase):
             await market.close()
 
 
+class Pulse42OptimizationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sector_live_flow_skips_outflow_when_inflow_covers_all_boards(self):
+        from types import SimpleNamespace
+        from backend.services.sector_live_flow import SectorLiveFlow
+
+        stamp = datetime(2026, 11, 20, 14, 51, 0, tzinfo=SH)
+        rows = [
+            {"code": "BK1000", "name": "行业甲", "main_net": 5e7, "amount": 2e9, "pct": 1.5, "market_time": stamp.isoformat()},
+            {"code": "BK1001", "name": "行业乙", "main_net": -3e7, "amount": 1e9, "pct": -0.8, "market_time": stamp.isoformat()},
+        ]
+        cache = Cache(":memory:")
+        market = SimpleNamespace(
+            cache=cache,
+            get=AsyncMock(return_value={
+                "data": {"items": rows, "total": 2},
+                "is_stale": False,
+                "source_url": "https://push2.eastmoney.com",
+            }),
+        )
+        engine = SectorLiveFlow(market)
+        try:
+            with patch("backend.services.sector_live_flow.now", return_value=stamp):
+                result = await engine.collect("industry", stamp)
+            market.get.assert_awaited_once()
+            self.assertEqual(len(result["items"]), 2)
+            self.assertTrue(result["top_verified"])
+        finally:
+            await engine.close()
+            await cache.close()
+
+    async def test_hot_money_simulator_retains_replay_across_small_file_cache_churn(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from backend.services.hot_money_simulator import HotMoneySimulator
+        from backend.services.strategy_inputs import StrategyInputs
+
+        current = datetime(2026, 11, 20, 14, 51, 0, tzinfo=SH)
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            (folder / "capital").mkdir()
+            bt_path = folder / "backtest.json"
+            bt_path.write_text(json.dumps({"schema_version": 1, "source": "合成回测"}), encoding="utf-8")
+            inputs = StrategyInputs(root)
+            sim = HotMoneySimulator(inputs)
+            fake_replay = {"sessions": 485, "from_day": "2024-01-02", "to_day": "2026-11-19",
+                           "universe": 1, "source": "合成回测", "results": []}
+            with patch("backend.services.hot_money_simulator.backtest_archive", return_value=fake_replay) as replay_mock:
+                first = await sim.report(current, False)
+                self.assertEqual(first["status"], "available")
+                self.assertEqual(replay_mock.call_count, 1)
+                # Read 30 distinct small files to churn StrategyInputs cache; replay must NOT re-run.
+                for idx in range(30):
+                    p = folder / "capital" / f"sh60{idx:04d}.json"
+                    p.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+                    await inputs.read(f"capital/sh60{idx:04d}.json", 1024)
+                second = await sim.report(current, False)
+                self.assertEqual(second["backtest"], fake_replay)
+                self.assertEqual(replay_mock.call_count, 1)
+                # Touching/updating backtest.json size invalidates stamp and recomputes once.
+                bt_path.write_text(json.dumps({"schema_version": 1, "source": "合成回测v2"}), encoding="utf-8")
+                await sim.report(current, False)
+                self.assertEqual(replay_mock.call_count, 2)
+
+    async def test_cache_history_at_batched_trim_and_release_brief_short_circuit(self):
+        from types import SimpleNamespace
+        from backend.services.release42 import ReleaseArchive
+
+        cache = Cache(":memory:")
+        try:
+            for idx in range(65):
+                cache.record("live:quote:sh600519", f"2026-11-20T10:{idx // 60:02d}:{idx % 60:02d}+08:00", {"p": idx}, keep=30)
+            # Duplicate timestamp does not corrupt history; stride trim keeps bounded window.
+            cache.record("live:quote:sh600519", "2026-11-20T10:01:04+08:00", {"p": 999}, keep=30)
+            top = cache.history("live:quote:sh600519", 30)
+            self.assertEqual(len(top), 30)
+            total_rows = cache.db.execute("SELECT COUNT(*) FROM history WHERE key = ?", ("live:quote:sh600519",)).fetchone()[0]
+            self.assertLessEqual(total_rows, 35)
+
+            cache.record("live:briefs", "2026-11-20T08:30", {"at": "2026-11-20T08:30:02+08:00", "lines": ["早盘"]})
+            matched = cache.history_at("live:briefs", ["2026-11-20T08:30", "2026-11-20T12:31"])
+            self.assertEqual(list(matched), ["2026-11-20T08:30"])
+
+            clock_mock = AsyncMock()
+            state = SimpleNamespace(market=SimpleNamespace(cache=cache, clock=clock_mock))
+            archive = ReleaseArchive(state, None)
+            await archive.tick(datetime(2026, 11, 20, 8, 30, 15, tzinfo=SH))
+            clock_mock.assert_not_awaited()
+            briefs = archive.briefs("2026-11-20")
+            self.assertEqual(briefs[0]["record"]["lines"], ["早盘"])
+        finally:
+            await cache.close()
+
+    def test_sync_backup_inner_validation_and_failed_auth_rate_limit(self):
+        from types import SimpleNamespace
+        from fastapi import HTTPException
+        from backend.services import release42
+
+        self.addCleanup(release42.AUTH_FAILURES.clear)
+        release42.AUTH_FAILURES.clear()
+        cache = Cache(":memory:")
+        self.addCleanup(cache.db.close)
+        token = "s" * 40
+        req = SimpleNamespace(
+            headers={"authorization": "Bearer " + token},
+            client=SimpleNamespace(host="198.51.100.77"),
+            app=SimpleNamespace(state=SimpleNamespace(market=SimpleNamespace(cache=cache))),
+        )
+        with patch.dict(os.environ, {"PULSE_SYNC_TOKEN": token}):
+            for invalid in (
+                {"version": 1, "watch": ["BADCODE"], "rules": [], "plans": {}},
+                {"version": 1, "watch": [], "rules": [{"code": "sh600519"}], "plans": {}},
+                {"version": 1, "watch": [], "rules": [], "plans": {"demo:sh600519": {"budget": 0, "fills": [], "stages": []}}},
+            ):
+                with self.assertRaises(HTTPException) as ctx:
+                    release42.backup(req, {"revision": 0, "data": invalid})
+                self.assertEqual(ctx.exception.status_code, 422)
+
+            bad_req = SimpleNamespace(**{**req.__dict__, "headers": {"authorization": "Bearer wrong"}})
+            for _ in range(8):
+                with self.assertRaises(HTTPException) as ctx:
+                    release42.backup(bad_req)
+                self.assertEqual(ctx.exception.status_code, 401)
+            with self.assertRaises(HTTPException) as throttled:
+                release42.backup(bad_req)
+            self.assertEqual(throttled.exception.status_code, 429)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -159,7 +159,7 @@ class Market:
             self.cache.record_many(history_entries)
             prefix = f"{mode}:quote:"
             for hkey, _, _, _ in history_entries:
-                self.cache.track_prefix(prefix, hkey, 400)
+                self.cache.track_prefix(prefix, hkey, 800)
         return {**payload, "data":rows, "is_stale":payload["is_stale"] or all(r["is_stale"] for r in rows)}
 
     async def bars(self, mode, code, period, adjust, count):
@@ -824,8 +824,9 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
                 if release42.present_time(row.get("t"),stamp,age=120):
                     extras["main_net"] = row.get("main_net")
                     break
-        if stamp and mode == "live":
-            archive, _ = await req.app.state.hot_money.snapshot(now())
+        current_time = now()
+        if stamp and mode == "live" and stamp.date() == current_time.date():
+            archive, _ = await req.app.state.hot_money.snapshot(current_time)
             if isinstance(archive,dict) and release42.present_time(archive.get("as_of"),stamp,age=120):
                 for row in archive.get("items") or []:
                     if isinstance(row,dict) and row.get("code")==code and release42.present_time(row.get("observed_at"),stamp,age=120):

@@ -4,6 +4,9 @@ import hmac
 import json
 import logging
 import os
+import re
+import time
+from collections import OrderedDict, deque
 from statistics import mean
 
 from fastapi import HTTPException
@@ -15,6 +18,8 @@ from backend.services.strategy_inputs import finite, safe_text, present_time
 
 SLOTS = {"09:25":"open", "14:57":"tail"}
 BRIEFS = {"08:30":"盘前简报", "12:31":"午间简报", "14:40":"尾盘简报", "16:05":"收盘简报"}
+SYNC_SYMBOL = re.compile(r"(?:sh|sz|bj)\d{6}\Z")
+AUTH_FAILURES: OrderedDict[str, deque[float]] = OrderedDict()
 
 
 def rank_rows(rows, cutoff, slot, history, sort):
@@ -140,20 +145,25 @@ class ReleaseArchive:
         return record
 
     def briefs(self,day):
-        records=dict(self.market.cache.history("live:briefs",100))
+        stamps=[day+"T"+t for t in BRIEFS]
+        lookup=getattr(self.market.cache,"history_at",None)
+        records=lookup("live:briefs",stamps) if lookup else dict(self.market.cache.history("live:briefs",100))
         return [{"slot":t,"title":title,"record":records.get(day+"T"+t)} for t,title in BRIEFS.items()]
 
     async def tick(self,current):
         slot,day=current.strftime("%H:%M"),current.date().isoformat()
         if current.weekday()>4 or slot not in (*SLOTS,*BRIEFS):
             return
-        clock=await self.market.clock("live")
-        if clock.get("calendar_error") or clock["phase"] in {"holiday","weekend","unknown"}:
-            return
         if slot in SLOTS:
             previous=self.latest(slot)
             if previous.get("day")==day and previous["status"]=="ready":
                 return
+        elif any(item["slot"]==slot and item["record"] for item in self.briefs(day)):
+            return
+        clock=await self.market.clock("live")
+        if clock.get("calendar_error") or clock["phase"] in {"holiday","weekend","unknown"}:
+            return
+        if slot in SLOTS:
             if clock["phase"] not in {"pause","close_auction"} or clock["time"][:10]!=day:
                 return
             packet=await self.market.get("live","idea_pool",5,SLOTS[slot])
@@ -169,8 +179,6 @@ class ReleaseArchive:
             self.market.cache.record("live:auction-rank:"+slot,day,{"day":day,"slot":slot,"status":"ready" if real else "unavailable",
                 "source":packet.get("source"),"pool_size":len(packet.get("data") or []),"coverage":len(real),"rankings":ranks,
                 "captured_at":observed.isoformat(timespec="seconds")},keep=90,replace=True)
-            return
-        if any(item["slot"]==slot and item["record"] for item in self.briefs(day)):
             return
         lines=[]
         if slot=="08:30":
@@ -191,7 +199,7 @@ class ReleaseArchive:
             if slot=="16:05":
                 lines.append("龙虎榜已有当日披露" if self.state.daily_lhb.get(day) else "龙虎榜等待当日披露")
         self.market.cache.record("live:briefs",day+"T"+slot,{"at":now().isoformat(timespec="seconds"),
-                                 "lines":lines or ["该时点暂无可核验数据"]},keep=100)
+                                 "lines":lines or ["该时点暂无可核验数据"]},keep=360)
 
     async def loop(self):
         if os.getenv("PULSE_SCHEDULER")!="1":
@@ -204,21 +212,73 @@ class ReleaseArchive:
             await asyncio.sleep(5)
 
 
+def _valid_backup_data(data):
+    if (not isinstance(data,dict) or set(data)!={"version","watch","rules","plans"} or data["version"]!=1
+            or not isinstance(data["watch"],list) or len(data["watch"])>60
+            or not all(isinstance(c,str) and SYNC_SYMBOL.fullmatch(c) for c in data["watch"])
+            or not isinstance(data["rules"],list) or len(data["rules"])>100
+            or not isinstance(data["plans"],dict) or len(data["plans"])>300):
+        return False
+    seen_rules=set()
+    for r in data["rules"]:
+        if (not isinstance(r,dict) or not isinstance(r.get("code"),str) or not SYNC_SYMBOL.fullmatch(r["code"])
+                or r["code"] in seen_rules or not isinstance(r.get("name"),str) or len(r["name"])>60
+                or not isinstance(r.get("note"),str) or len(r["note"])>240
+                or not isinstance(r.get("samples"),list) or len(r["samples"])>60
+                or not isinstance(r.get("events"),list) or len(r["events"])>30):
+            return False
+        seen_rules.add(r["code"])
+    for key,plan in data["plans"].items():
+        budget=finite(plan.get("budget")) if isinstance(plan,dict) else None
+        if (not isinstance(key,str) or not key.startswith("live:") or not SYNC_SYMBOL.fullmatch(key[5:])
+                or budget is None or budget<0
+                or not isinstance(plan.get("fills"),list) or len(plan["fills"])>500
+                or not isinstance(plan.get("stages"),list) or len(plan["stages"])>200):
+            return False
+    return True
+
+
+def _check_sync_auth(req,token):
+    current=time.monotonic()
+    peer=getattr(getattr(req,"client",None),"host",None) or "local"
+    for key,limit in (("all",30),(f"ip:{peer}",8)):
+        q=AUTH_FAILURES.get(key)
+        if q:
+            while q and q[0]<=current-60:
+                q.popleft()
+            if len(q)>=limit:
+                AUTH_FAILURES.move_to_end(key)
+                raise HTTPException(429,"同步密钥校验失败次数过多，请稍后再试")
+    if hmac.compare_digest(req.headers.get("authorization","").encode(),("Bearer "+token).encode()):
+        return
+    for key in ("all",f"ip:{peer}"):
+        q=AUTH_FAILURES.setdefault(key,deque())
+        while q and q[0]<=current-60:
+            q.popleft()
+        q.append(current)
+        AUTH_FAILURES.move_to_end(key)
+    while len(AUTH_FAILURES)>1024:
+        AUTH_FAILURES.popitem(last=False)
+    raise HTTPException(401,"同步密钥无效")
+
+
 def backup(req,payload=None):
     token=os.getenv("PULSE_SYNC_TOKEN","")
     if len(token)<32:
         raise HTTPException(503,"站点尚未配置私人同步密钥")
-    if not hmac.compare_digest(req.headers.get("authorization","").encode(),("Bearer "+token).encode()):
-        raise HTTPException(401,"同步密钥无效")
-    db=req.app.state.market.cache.db
-    db.execute("CREATE TABLE IF NOT EXISTS owner_backup (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER, payload TEXT)")
+    _check_sync_auth(req,token)
+    cache=req.app.state.market.cache
+    db=cache.db
+    if not getattr(cache,"_backup_ready",False):
+        db.execute("CREATE TABLE IF NOT EXISTS owner_backup (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER, payload TEXT)")
+        cache._backup_ready=True
     if payload is None:
         row=db.execute("SELECT revision,payload FROM owner_backup WHERE id=1").fetchone()
         return {"revision":row[0],"data":json.loads(row[1])} if row else {"revision":0,"data":None}
+    if not isinstance(payload,dict):
+        raise HTTPException(422,"备份格式无效")
     revision,data=payload.get("revision"),payload.get("data")
-    if (type(revision) is not int or revision<0 or not isinstance(data,dict) or
-            set(data)!={"version","watch","rules","plans"} or data["version"]!=1 or not isinstance(data["plans"],dict)
-            or not isinstance(data["watch"],list) or len(data["watch"])>60 or not isinstance(data["rules"],list) or len(data["rules"])>100):
+    if type(revision) is not int or revision<0 or not _valid_backup_data(data):
         raise HTTPException(422,"备份格式无效")
     try:
         raw=json.dumps(data,ensure_ascii=False,allow_nan=False)

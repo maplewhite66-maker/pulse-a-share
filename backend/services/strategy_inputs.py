@@ -33,27 +33,41 @@ class StrategyInputs:
         self.lock = asyncio.Lock()
         self.cache = OrderedDict()
 
-    async def read(self, relative, max_bytes):
+    async def stat(self, relative, max_bytes):
+        if not self.root:
+            return None, "授权数据目录未配置"
+        try:
+            _, stamp = await asyncio.to_thread(self._stat, relative, max_bytes)
+        except FileNotFoundError:
+            return None, "等待授权数据快照"
+        except (OSError, ValueError):
+            return None, "授权数据未通过格式或容量校验"
+        return stamp, None
+
+    async def read(self, relative, max_bytes, *, cache=True):
         if not self.root:
             return None, "授权数据目录未配置"
         async with self.lock:
             try:
-                data = await asyncio.to_thread(self._read, relative, max_bytes)
+                data = await asyncio.to_thread(self._read, relative, max_bytes, cache)
             except FileNotFoundError:
                 return None, "等待授权数据快照"
             except (OSError, ValueError, TypeError, RecursionError):
                 return None, "授权数据未通过格式或容量校验"
         return data, None
 
-    def _read(self, relative, max_bytes):
+    def _stat(self, relative, max_bytes):
         path = (self.root / relative).resolve()
         if not path.is_relative_to(self.root):
             raise ValueError("path outside research data root")
         stat = path.stat()
         if not path.is_file() or not 0 < stat.st_size <= max_bytes:
             raise ValueError("invalid snapshot size")
-        stamp = (stat.st_mtime_ns, stat.st_size)
-        previous = self.cache.get(path)
+        return path, (stat.st_mtime_ns, stat.st_size)
+
+    def _read(self, relative, max_bytes, cache=True):
+        path, stamp = self._stat(relative, max_bytes)
+        previous = self.cache.get(path) if cache else None
         if previous and previous[0] == stamp:
             self.cache.move_to_end(path)
             return previous[1]
@@ -64,8 +78,9 @@ class StrategyInputs:
         data = json.loads(raw)
         if not isinstance(data, dict) or data.get("schema_version") != 1:
             raise ValueError("unsupported research schema")
-        self.cache[path] = (stamp, data)
-        self.cache.move_to_end(path)
-        while len(self.cache) > 20:
-            self.cache.popitem(last=False)
+        if cache:
+            self.cache[path] = (stamp, data)
+            self.cache.move_to_end(path)
+            while len(self.cache) > 64:
+                self.cache.popitem(last=False)
         return data

@@ -1,10 +1,44 @@
+import type {Sample,Tracked} from './tracking';
+
 export type Side='buy'|'sell';
 export type Fill={side:Side;price:number;quantity:number;fee:number;day:string;reportedName?:string};
 export type Stage={side:Side;price:number;quantity:number;note:string};
 export type TradePlan={budget:number;stages:Stage[];fills:Fill[]};
+export type WorkspaceBackupData={version:1;watch:string[];rules:Tracked[];plans:Record<string,TradePlan>};
 
 export const emptyPlan:TradePlan={budget:0,stages:[],fills:[]};
 export const tradePlanStorage='trade-plans-v1';
+
+const isSyncSymbol=(v:unknown):v is string=>typeof v==='string'&&/^(sh|sz|bj)\d{6}$/.test(v);
+const isPositive=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>0;
+const isSample=(s:Sample)=>Boolean(s)&&typeof s.time==='string'&&Number.isFinite(Date.parse(s.time))&&isPositive(s.price)&&(s.pct===null||Number.isFinite(s.pct));
+
+export function validateWorkspaceBackup(
+  value:WorkspaceBackupData,
+  today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short'}).format(new Date()),
+):WorkspaceBackupData{
+  if(!value||value.version!==1||!Array.isArray(value.watch)||value.watch.length>60||!value.watch.every(isSyncSymbol)||
+      !Array.isArray(value.rules)||value.rules.length>100||!value.rules.every(r=>Boolean(r)&&typeof r==='object')||
+      new Set(value.rules.map(r=>r.code)).size!==value.rules.length||
+      !value.plans||typeof value.plans!=='object'||Array.isArray(value.plans)||Object.keys(value.plans).length>300)throw Error('备份结构或数量无效');
+  for(const r of value.rules){
+    if(!isSyncSymbol(r.code)||typeof r.name!=='string'||r.name.length>60||typeof r.note!=='string'||r.note.length>240||
+       [r.upper,r.lower,r.reduce].some(v=>v!=null&&!isPositive(v))||(r.baseline!=null&&!isSample(r.baseline))||
+       !Array.isArray(r.samples)||r.samples.length>60||!r.samples.every(isSample)||!Array.isArray(r.events)||r.events.length>30||
+       !r.events.every(e=>Boolean(e)&&Number.isFinite(Date.parse(e.time))&&isPositive(e.price)&&isPositive(e.target)&&['upper','lower','reduce'].includes(e.direction)))throw Error('追踪规则或快照无效');
+  }
+  for(const [key,p] of Object.entries(value.plans)){
+    if(!key.startsWith('live:')||!isSyncSymbol(key.slice(5))||!p||!Number.isFinite(p.budget)||p.budget<0||
+      !Array.isArray(p.fills)||p.fills.length>500||!Array.isArray(p.stages)||p.stages.length>200)throw Error('交易计划无效');
+    const history:TradePlan={...emptyPlan,fills:[]};
+    for(const f of p.fills){
+      if(!f||!['buy','sell'].includes(f.side)||fillError(f,history,today)||(f.reportedName!=null&&typeof f.reportedName!=='string'))throw Error('成交记录无效');
+      history.fills.push(f);
+    }
+    if(p.stages.some(s=>!s||!['buy','sell'].includes(s.side)||!isPositive(s.price)||!Number.isSafeInteger(s.quantity)||s.quantity<=0||typeof s.note!=='string'))throw Error('分批计划无效');
+  }
+  return value;
+}
 
 export function estimateBoardLots(capital: string, price: string, percent: string) {
   // Parse the form's two-decimal inputs directly, keeping the budget calculation exact.

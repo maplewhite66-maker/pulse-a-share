@@ -1,34 +1,8 @@
 import {useState} from 'react';
 import {saved} from './data';
-import {tradePlanStorage,fillError,emptyPlan,type TradePlan} from './trade-ledger';
-import type {Tracked,Sample} from './tracking';
+import {tradePlanStorage,validateWorkspaceBackup as validate,type TradePlan,type WorkspaceBackupData as Backup} from './trade-ledger';
+import type {Tracked} from './tracking';
 
-type Backup={version:1;watch:string[];rules:Tracked[];plans:Record<string,TradePlan>};
-const symbol=(v:unknown)=>typeof v==='string'&&/^(sh|sz|bj)\d{6}$/.test(v);
-const pos=(v:unknown)=>typeof v==='number'&&Number.isFinite(v)&&v>0;
-const sample=(s:Sample)=>s&&typeof s.time==='string'&&Number.isFinite(Date.parse(s.time))&&pos(s.price)&&(s.pct===null||Number.isFinite(s.pct));
-function validate(value:Backup):Backup{
-  const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short'}).format(new Date());
-  if(!value||value.version!==1||!Array.isArray(value.watch)||value.watch.length>60||!value.watch.every(symbol)||
-      !Array.isArray(value.rules)||value.rules.length>100||new Set(value.rules.map(r=>r.code)).size!==value.rules.length||
-      !value.plans||typeof value.plans!=='object'||Array.isArray(value.plans))throw Error('备份结构或数量无效');
-  for(const r of value.rules){
-    if(!r||!symbol(r.code)||typeof r.name!=='string'||typeof r.note!=='string'||
-       [r.upper,r.lower,r.reduce].some(v=>v!=null&&!pos(v))||(r.baseline!=null&&!sample(r.baseline))||
-       !Array.isArray(r.samples)||r.samples.length>60||!r.samples.every(sample)||!Array.isArray(r.events)||r.events.length>30||
-       !r.events.every(e=>e&&Number.isFinite(Date.parse(e.time))&&pos(e.price)&&pos(e.target)&&['upper','lower','reduce'].includes(e.direction)))throw Error('追踪规则或快照无效');
-  }
-  for(const [key,p] of Object.entries(value.plans)){
-    if(!key.startsWith('live:')||!symbol(key.slice(5))||!p||!Number.isFinite(p.budget)||p.budget<0||!Array.isArray(p.fills)||!Array.isArray(p.stages))throw Error('交易计划无效');
-    const history:TradePlan={...emptyPlan,fills:[]};
-    for(const f of p.fills){
-      if(!f||!['buy','sell'].includes(f.side)||fillError(f,history,today)||(f.reportedName!=null&&typeof f.reportedName!=='string'))throw Error('成交记录无效');
-      history.fills.push(f);
-    }
-    if(p.stages.some(s=>!s||!['buy','sell'].includes(s.side)||!pos(s.price)||!Number.isSafeInteger(s.quantity)||s.quantity<=0||typeof s.note!=='string'))throw Error('分批计划无效');
-  }
-  return value;
-}
 export function WorkspaceBackup({watch,rules}:{watch:string[];rules:Tracked[]}){
   const [pending,setPending]=useState<Backup|null>(null),[message,setMessage]=useState(''),[token,setToken]=useState(''),[revision,setRevision]=useState<number|null>(null);
   function current():Backup{
@@ -60,7 +34,7 @@ export function WorkspaceBackup({watch,rules}:{watch:string[];rules:Tracked[]}){
   }
   return <details className="research-foot"><summary>工作台备份与恢复</summary><p>包含自选、真实模式追踪规则和交易台账。</p>
     <button className="btn" onClick={download}>导出 JSON</button> <label>读取备份文件 <input type="file" accept=".json" onChange={async e=>{
-      const file=e.target.files?.[0];setPending(null);if(!file)return;try{if(file.size>524288)throw Error('文件超过 512 KB');setPending(validate(JSON.parse(await file.text())));setMessage('文件已读取')}catch(err){setMessage(String(err))}
+      const file=e.currentTarget.files?.[0];e.currentTarget.value='';setPending(null);if(!file)return;try{if(file.size>524288)throw Error('文件超过 512 KB');setPending(validate(JSON.parse(await file.text())));setMessage('文件已读取')}catch(err){setMessage(String(err))}
     }}/></label>
     <p><label>私人同步密钥 <input type="password" autoComplete="off" value={token} onChange={e=>{setToken(e.target.value);setRevision(null);setPending(null)}}/></label>
       <button className="btn" disabled={!token} onClick={()=>void cloud(false)}>读取云端版本</button>
