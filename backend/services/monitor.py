@@ -46,7 +46,7 @@ def stance(rows):
     if len(valid) < 3:
         return {"label":"数据不足", "action":"等待至少3个有效指数；不推断市场方向", "coverage":len(valid)}
     avg = sum(q["pct"] for q in valid)/len(valid)
-    above = sum(q.get("open", 0) > 0 and q["price"] >= q["open"] for q in valid)
+    above = sum((q.get("open") or 0) > 0 and (q.get("price") or 0) >= q["open"] for q in valid)
     if avg >= .5 and above >= len(valid)*.6:
         label, action = "偏强观察", "只观察量价同向标的，等待回踩承接；涨幅或量能条件失效时移出候选"
     elif avg <= -.7 and sum(q["pct"] < 0 for q in valid) >= len(valid)*.6:

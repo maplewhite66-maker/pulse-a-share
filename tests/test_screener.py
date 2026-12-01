@@ -1,6 +1,7 @@
 import asyncio
-from datetime import date
+from datetime import date, datetime
 import unittest
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -9,7 +10,7 @@ from pydantic import ValidationError
 from backend.adapters.live import response
 from backend.main import Market, create_app
 from backend.services.cache import Cache
-from backend.services.screener import ScreenRequest, screen
+from backend.services.screener import ScreenRequest, market_breadth, screen
 
 
 def row(code, pct, amount, name="样本个股", stamp="2026-11-10T15:00:00+08:00"):
@@ -36,6 +37,19 @@ class ScreenTests(unittest.TestCase):
             self.assertTrue(all(r["amount"] is not None for r in result["items"]))
             self.assertEqual(result["matched"],3)
 
+    def test_mixed_snapshot_counts_only_verified_rows(self):
+        current = "2026-12-01T10:30:00+08:00"
+        stamps = [current, "2026-12-01T10:28:00+08:00", "2026-12-01T10:27:59+08:00",
+                  "2026-11-30T15:00:00+08:00", None, "2026-12-01T10:35:00+08:00"]
+        rows = [row(f"sh60000{i}", 1, 3e8, stamp=stamp) for i, stamp in enumerate(stamps)]
+        breadth = market_breadth(rows, current, current)
+        self.assertEqual((breadth["covered"], breadth["up"], breadth["total"], breadth["amount"]), (2, 2, 6, None))
+        self.assertEqual(market_breadth(rows[:2], current, current)["amount"], 6e8)
+        self.assertIsNone(market_breadth(rows, None))
+        items = screen(rows, ScreenRequest(), current, current)["items"]
+        self.assertEqual([r["code"] for r in items], ["sh600000", "sh600001"])
+        self.assertFalse(screen([rows[4]], ScreenRequest(), current)["matched"])
+
     def test_rejects_invalid_ranges_and_scope(self):
         for options in [{"scope":"board"},{"scope":"watch","codes":["bad"]},
                         {"ranges":[{"field":"pct","minimum":6,"maximum":4}]},
@@ -60,6 +74,21 @@ class ScreenTests(unittest.TestCase):
 
 
 class MarketReuseTest(unittest.IsolatedAsyncioTestCase):
+    async def test_first_trading_day_retains_previous_month_and_marks_unverified_packets(self):
+        now = datetime.fromisoformat("2026-12-01T10:30:00+08:00")
+        service = Market(Cache(":memory:"), object())
+        self.addAsyncCleanup(service.close)
+        service.get = AsyncMock(side_effect=[{"data": ["2026-12-01"], "source": "calendar", "error": None},
+                                             {"data": ["2026-11-27", "2026-11-30"]}])
+        with patch("backend.main.now", return_value=now):
+            clock = await service.clock("live")
+        self.assertEqual((clock["previous_trading_day"], clock["latest_day"]), ("2026-11-30", "2026-12-01"))
+        packet = {"data": [{}], "market_time": now.isoformat(), "is_stale": False}
+        self.assertFalse(service.check_snapshot_date(packet, clock)["is_stale"])
+        for stamp in (None, "2026-11-30T15:00:00+08:00", "2026-12-01T10:20:00+08:00", "2026-12-02T10:30:00+08:00"):
+            self.assertTrue(service.check_snapshot_date({**packet, "market_time": stamp}, clock)["is_stale"])
+        self.assertTrue(service.check_snapshot_date(packet, {**clock, "active": False, "latest_day": None})["is_stale"])
+
     async def test_live_screener_and_breadth_share_one_collection(self):
         today=date.today().isoformat()
 

@@ -1,5 +1,6 @@
 """Validate filters and apply them to a complete, mode-specific snapshot."""
 import re
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -54,18 +55,45 @@ class ScreenRequest(BaseModel):
         return self
 
 
-def market_breadth(rows):
-    changes = [r["pct"] for r in rows if r["pct"] is not None]
-    if not changes:
-        return None
-    return {"up": sum(x > 0 for x in changes), "down": sum(x < 0 for x in changes),
-            "flat": sum(x == 0 for x in changes), "covered": len(changes), "total": len(rows),
-            "amount": sum(r["amount"] for r in rows) if all(r.get("amount") is not None for r in rows) else None}
-
-
-def screen(rows, query, market_time):
-    watch = set(query.codes)
+def snapshot_membership(market_time, current):
+    """Build a timestamp predicate once per packet. Repeated exchange stamps share one parse."""
     snapshot_day = market_time[:10] if market_time else None
+    checked_at = datetime.fromisoformat(current) if current else None
+    accepted = {}
+
+    def matches(stamp):
+        if not isinstance(stamp, str) or (snapshot_day and stamp[:10] != snapshot_day):
+            return False
+        if checked_at is None:
+            return True
+        if stamp not in accepted:
+            try:
+                age = (checked_at - datetime.fromisoformat(stamp)).total_seconds()
+                accepted[stamp] = -10 <= age <= 120
+            except (TypeError, ValueError):
+                accepted[stamp] = False
+        return accepted[stamp]
+
+    return matches
+
+
+def market_breadth(rows, market_time, current=None):
+    if not market_time:
+        return None
+    matches = snapshot_membership(market_time, current)
+    covered = [r for r in rows if matches(r.get("market_time")) and r.get("pct") is not None]
+    if not covered:
+        return None
+    changes = [r["pct"] for r in covered]
+    amount_complete = len(covered) == len(rows) and all(r.get("amount") is not None for r in covered)
+    return {"up": sum(x > 0 for x in changes), "down": sum(x < 0 for x in changes),
+            "flat": sum(x == 0 for x in changes), "covered": len(covered), "total": len(rows),
+            "amount": sum(r["amount"] for r in covered) if amount_complete else None}
+
+
+def screen(rows, query, market_time, current=None):
+    watch = set(query.codes)
+    in_snapshot = snapshot_membership(market_time, current)
     candidates = [r for r in rows if (query.scope != "watch" or r["code"] in watch)
                   and (query.exchange == "all" or r["code"].startswith(query.exchange)) and r["code"] not in INDICES]
     eligible, matches = [], []
@@ -74,7 +102,7 @@ def screen(rows, query, market_time):
         name, price, pct = row.get("name"), row.get("price"), row.get("pct")
         if not name or price is None or price <= 0 or pct is None:
             continue
-        if snapshot_day and row.get("market_time") and row["market_time"][:10] < snapshot_day:
+        if not in_snapshot(row.get("market_time")):
             continue
         if query.exclude_risk and RISK_NAME.search(name.strip()):
             continue
