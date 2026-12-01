@@ -119,6 +119,7 @@ class Market:
             previous = prior["data"] or []
         return {"phase":state, "label":label, "time":current.isoformat(), "latest_day":max(previous, default=None),
                 "active":state in ACTIVE, "tail":state in {"afternoon","close_auction"} and current.hour==14 and current.minute>=45,
+                "previous_trading_day":max((d for d in previous if d < today),default=None),
                 "calendar_source":cal["source"], "calendar_error":cal["error"]}
 
     async def quotes(self, mode, codes, clock=None, *, refresh=False, show_saved=False):
@@ -207,7 +208,7 @@ class Market:
         return await self.get(mode, "pool", 120, day, kind)
 
     async def market_universe(self, clock):
-        packet = await self.get("live", "universe", 300 if clock["active"] else 900, defer=True)
+        packet = await self.get("live", "universe", 120 if clock["active"] else 900, defer=True)
         return self.check_snapshot_date(packet, clock)
 
     def check_snapshot_date(self, packet, clock):
@@ -223,6 +224,8 @@ class Market:
         packet = await self.market_universe(clock)
         if packet["data"] is None:
             return self.cache.fallback("live:breadth:", packet["error"])
+        if clock["active"] and not fresh(packet.get("market_time"),clock["time"],120):
+            packet = {**packet,"is_stale":True}
         data = market_breadth(packet["data"])
         return {**packet, "data": data, "error": packet["error"] if data else "东方财富 · 涨跌幅字段为空"}
 
@@ -327,6 +330,17 @@ class Market:
             self.breadth(mode, clock),
             *(self.pool(mode, kind, clock["latest_day"]) for kind in ("up","down","broken","yesterday")))
         data = market_mood(market["data"] or {}, *(p["data"] for p in pools))
+        if mode=="live" and (clock["active"] or data.get("amount") is None):
+            index_packet=await self.quotes(mode,("sh000001","sz399001"),clock)
+            indices={r["code"]:r for r in index_packet.get("data") or [] if not r.get("is_stale")
+                     and (r.get("market_time") or "")[:10]==clock["latest_day"]}
+            sh,sz=indices.get("sh000001"),indices.get("sz399001")
+            if sh and sz and data.get("amount") is None and all(release42.finite(r.get("amount")) is not None for r in (sh,sz)):
+                data.update(amount=sh["amount"]+sz["amount"],amount_source="上证指数与深证成指报价成交额合计")
+            covered=data.get("covered") or 0
+            if (clock["active"] and sh and not market["is_stale"] and covered and covered==data.get("total")
+                    and (sh.get("pct") or 0)>0 and (data.get("down") or 0)/covered>.7):
+                data["divergence"]="上证指数上涨，全市场超过七成个股下跌"
         return {**self.local(mode, data, "全市场涨跌与涨跌停池"),
                 "market_time":market["market_time"], "is_stale":all(p["is_stale"] for p in (market, *pools)),
                 "data":{**data, "sources":dict(zip(("breadth","up","down","broken","yesterday"),

@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 import os
-from datetime import datetime, timedelta
+
 from statistics import mean
 
 from fastapi import HTTPException

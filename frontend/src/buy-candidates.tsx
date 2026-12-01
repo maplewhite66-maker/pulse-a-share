@@ -1,5 +1,6 @@
 import {useEffect,useState} from 'react';
 import {externalUrl,fmt,money,percent,timeText,tone,useFeed,type Clock,type Mode,type Num,type Part} from './data';
+import {AuctionRanks} from './release-research';
 import {AuctionWatch} from './auction-watch';
 import {ResearchSource} from './research';
 import type {Tracked} from './tracking';
@@ -47,6 +48,7 @@ export function BuyCandidates({mode,clock,visible,revision,watch,tracked,openCha
     <header className="research-head"><div><div className="kicker">04 / SESSION CANDIDATES</div><h2>{tab==='archive'?'收盘复盘分析':'竞价观察与开收盘候选'}</h2>
       <p>{tab==='archive'?'核对当日公开席位和次日观察名单。':'开盘找承接，尾盘找量价同步，收盘后复核次日观察名单。'}</p></div>
       <span className="badge">{mode==='demo'?'离线演示':clock?.label??'等待时段确认'}</span></header>
+    {visible&&tab!=='archive'&&<AuctionRanks slot={tab==='open'?'09:25':'14:57'} mode={mode} revision={revision} openChart={openChart}/>}
     <AuctionWatch visible={visible&&mode==='live'&&tab==='open'} revision={revision}/>
     <div className="research-bar ideas-controls">
       <div className="tabs" role="group" aria-label="候选时段">{(['open','tail','archive'] as const).map(key=>

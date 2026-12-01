@@ -1,5 +1,7 @@
 import {Component,lazy,Suspense,useCallback,useEffect,useRef,useState,type ReactNode,type SetStateAction} from 'react';
 import {createRoot} from 'react-dom/client';
+import {WorkspaceBackup} from './workspace-backup';
+import {MicroIndicators} from './release-research';
 import {Screener,Tracking} from './research';
 import {WeightedSectorTreemap} from './weighted-sector-treemap';
 import {newTrack,TRACK_LIMIT,type Tracked} from './tracking';
@@ -161,7 +163,7 @@ function App(){
   const [newsTab,setNewsTab]=useState('news');
   const [client]=useSaved('client',()=>globalThis.crypto?.randomUUID?.()||'client-'+Math.random().toString(36).slice(2),isClientId);
   const [selected,setSelected]=useState(seed[0]), [period,setPeriod]=useState('day'), [adjust,setAdjust]=useState('qfq');
-  const [view,setView]=useState<'kline'|'line'|'macd'|'rsi'>('kline');
+  const [view,setView]=useState<'kline'|'line'|'macd'|'rsi'|'micro'>('kline');
   const [kind,setKind]=useState('industry'),[span,setSpan]=useState('today'),[order,setOrder]=useState('inflow');
   const [sectorView,setSectorView]=useState('table'),[board,setBoard]=useState<string|null>(null);
   const [flowSpan,setFlowSpan]=useState('minute'),[detail,setDetail]=useState('summary');
@@ -179,6 +181,12 @@ function App(){
   const stream=useStream(mode,codes,revision);
   const health=useFeed<Clock>(stream.online?null:'/api/system/health',mode,30_000,revision);
   const clock=stream.clock??health?.data;
+  const lastReminder=useRef('');
+  const reviewDay=mode==='live'&&clock?.phase==='open_auction'&&clock.time.slice(11,16)==='09:15'?clock.previous_trading_day:null;
+  useEffect(()=>{
+    if(!reviewDay||!notify||lastReminder.current===reviewDay||!('Notification' in window)||Notification.permission!=='granted')return;
+    lastReminder.current=reviewDay;new Notification('Pulse 竞价开始',{body:'复核 '+reviewDay+' 的持仓和交易计划',tag:'pulse-review-'+reviewDay});
+  },[notify,reviewDay]);
   const cadence=clock?.quote_interval_s??(mode==='demo'?5:3);
   const quoteInterval=cadence*1000;
   const indexFeed=useFeed<Quote[]>(!stream.online?'/api/market/indices':null,mode,quoteInterval,revision,undefined,{refreshOnRevision:true});
@@ -325,6 +333,8 @@ function App(){
   const moodPanel=<Panel id="mood" kicker="MARKET BREADTH" title="市场情绪" actions={<span className="badge">全市场</span>}>
     <div className="mood-top"><div><span className="muted">情绪评分 / 100</span><strong>{fmt(moodData?.heat.score,0)}</strong></div>
       <div className="ring" style={{background:'conic-gradient(var(--rise) '+(upShare*100)+'%, '+(total?'var(--fall)':'var(--line)')+' 0)'}}><div>{total?fmt(upShare*100,0)+'%':'—'}<small>上涨占比</small></div></div></div>
+    {moodData?.divergence&&<p className="watch-error">{moodData.divergence}</p>}
+    {moodData?.amount_source&&<small>{moodData.amount_source}</small>}
     <div className="breadth"><span className="rise">上涨 {fmt(gainers,0)}</span><span>平盘 {fmt(moodData?.flat,0)}</span><span className="fall">下跌 {fmt(losers,0)}</span></div>
     <div className="breadthbar"><i style={{width:(upShare*100)+'%'}}/></div>
     <div className="metric-grid"><Metric label="涨停" value={fmt(moodData?.limit_up,0)} cls="rise"/><Metric label="跌停" value={fmt(moodData?.limit_down,0)} cls="fall"/>
@@ -362,6 +372,7 @@ function App(){
         ['alerts','bell','预警'],['monitor','clock','全天策略'],['tracking','target','追踪'],['plan','layers','交易复盘'],['screen','filter','选股'],['ground-volume','filter','地量严选'],['hourly','clock','超短线'],['paper','pulse','模拟交易'],['ideas','pulse','开收盘'],['close-review','clock','收盘复盘'],['global','globe','全球行情'],['tomorrow','star','明日关注'],['price','pulse','走势'],['tail','clock','尾盘']].filter(([id])=>canDemo||id!=='paper').map(([id,icon,text])=><button key={id} className={id===activeNav?'active':''} aria-current={id===activeNav?'page':undefined} onClick={()=>navigate(id)}><Glyph name={icon} size={18}/><small>{text}</small></button>)}</nav>
       <span className="rail-version">PULSE 4.2</span></aside>
     <main className="workspace">
+      {reviewDay&&<div className="research-bar" role="status">09:15 集合竞价 · 请复核 {reviewDay} 的交易记录。<a href="#plan">查看复盘</a></div>
       <header className="top"><div className="brand"><div className="kicker"><span className="tag-line"/> PULSE <span className="sep">/</span> MARKET TERMINAL</div><h1>A 股智能盯盘台</h1></div>
       <div className="top-actions"><QuoteClock sample={quotes?.fetched_at??indexData?.fetched_at} cadence={cadence} stale={Boolean(quotes?.is_stale)}/>
         <span className={'session '+(clock?.active?'active':'')}><i/>{clock?.label??'交易状态查询中'}</span>
@@ -371,6 +382,7 @@ function App(){
         <button className={'icon '+(settings?'chosen':'')} title="面板设置" aria-label="面板设置" onClick={()=>setSettings(!settings)}><Glyph name="settings"/></button>
       </div></header>
       <div className="content">
+        {settings&&<WorkspaceBackup watch={watch} rules={tracking.live}/>}
         {settings&&<div className="settings"><div><strong>工作台布局</strong><div className="settings-options">
           {Object.entries(panelNames).map(([k,label])=><label key={k}><input type="checkbox" checked={show(k as PanelKey)} onChange={()=>setLayout({...layout,hidden:show(k as PanelKey)?[...layout.hidden,k as PanelKey]:layout.hidden.filter(x=>x!==k)})}/>{label}</label>)}
           <label><input type="checkbox" checked={layout.width==='wide'} onChange={e=>setLayout({...layout,width:e.target.checked?'wide':'standard'})}/>加宽图表</label>
@@ -439,17 +451,18 @@ function App(){
             <CapLine label="换手率" value={percent(current?.turnover)}/><CapLine label="振幅" value={percent(current?.amplitude)}/>
             <CapLine label="流通市值" value={money(current?.float_cap)}/><CapLine label="总市值" value={money(current?.market_cap)}/>
             <details className="explain"><summary>盘口五档</summary>
+              {current?.auction_book&&<CapLine label={'竞价五档 · '+timeText(current.market_time)} value={'买 '+fmt(current.auction_book.bid_lots,0)+' / 卖 '+fmt(current.auction_book.ask_lots,0)+' 手 · 委比 '+fmt(current.auction_book.imbalance_pct)+'%'}/>}
               {current?.book?.length?current.book.map((b,i)=><CapLine key={i} label={'买 '+(i+1)+' '+fmt(b.bid)+' / '+fmt(b.bid_lots,0)+' 手'} value={'卖 '+(i+1)+' '+fmt(b.ask)+' / '+fmt(b.ask_lots,0)+' 手'}/>):<Empty text="盘口五档未接入"/>}</details>
           </div></Panel>}
           </div>
           <div className={'column center-col '+(layout.sectorFirst?'sector-first':'')}>
           {show('price')&&<Panel id="price" className="price-panel" kicker="PRICE ACTION" title={<>{current?.name??indices.find(x=>x[0]===selected)?.[1]??selected.slice(2)} <small>{selected.toUpperCase()}</small></>}
-            actions={<Tabs label="走势类型" items={[[ 'kline','K线'],['line','分时'],['macd','MACD'],['rsi','RSI']]} value={view} onChange={v=>{setView(v as typeof view);if(v==='line')setPeriod('m1')}}/>}>
+            actions={<Tabs label="走势类型" items={[[ 'kline','K线'],['line','分时'],['macd','MACD'],['rsi','RSI'],...(stockSelected?[['micro','十维指标']]:[])]} value={view} onChange={v=>{setView(v as typeof view);if(v==='line')setPeriod('m1')}}/>}>
             <div className="hero"><strong className={tone(current?.pct)}>{fmt(current?.price)}</strong><span className={tone(current?.pct)}>{percent(current?.pct)}</span><small>成交额 {money(current?.amount)}</small></div>
             <div className="chart-controls"><Tabs label="K线周期" items={periods} value={period} onChange={setPeriod}/><label className="muted">复权 <select aria-label="复权" disabled={periods.slice(0,5).some(x=>x[0]===period)||indices.some(x=>x[0]===selected)} value={adjust} onChange={e=>setAdjust(e.target.value)}><option value="qfq">前复权</option><option value="hfq">后复权</option><option value="none">不复权</option></select></label></div>
             <div className="chart-meta"><span className="ma5">MA5 {fmt(lastBar?.ma5)}</span><span className="ma20">MA20 {fmt(lastBar?.ma20)}</span>
               <span>RSI {fmt(lastBar?.rsi)}</span><span>MACD {fmt(lastBar?.macd,3)}</span><span className="chart-help">滚轮缩放 · 拖动查看</span></div>
-            <div className="price-chart">{bars.length?<Suspense fallback={<Empty text="正在加载图表"/>}><PriceChart signals={chart?.data?.signals} bars={bars} view={view} period={period} volumeUnit={chart?.data?.volume_unit??'手'}/></Suspense>:<Empty text={chart?.error||'正在读取价格序列'}/>}</div>
+            <div className="price-chart">{view==='micro'?(stockSelected?<MicroIndicators code={selected} mode={mode} revision={revision}/>:<Empty text="请选择个股"/>):bars.length?<Suspense fallback={<Empty text="正在加载图表"/>}><PriceChart signals={chart?.data?.signals} bars={bars} view={view} period={period} volumeUnit={chart?.data?.volume_unit??'手'}/></Suspense>:<Empty text={chart?.error||'正在读取价格序列'}/>}</div>
             <div className="subnav"><Tabs label="个股详情" value={detail} onChange={setDetail} items={[[ 'summary','走势摘要'],['flow','主力资金']]}/>
               {detail==='flow'&&<Tabs label="资金序列" value={flowSpan} onChange={setFlowSpan} items={[[ 'minute','当日'],['day','日级']]}/>}
               {stockSelected&&<><button className="btn" onClick={trackCurrent}>{tracked.some(r=>r.code===selected)?'查看追踪':'追踪个股'}</button>

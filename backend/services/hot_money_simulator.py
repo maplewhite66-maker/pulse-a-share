@@ -190,11 +190,33 @@ def prepare_archive(payload, current):
     return sessions, matrix, events
 
 
+def walk_forward(trades, days):
+    folds = []
+    mid = days // 2
+    for fold in range(3):
+        start = mid + fold * (days-mid) // 3
+        end = mid + (fold+1) * (days-mid) // 3
+        train = [gain for _, sell, gain in trades if sell < start]
+        test = [gain for buy, sell, gain in trades if start <= buy <= sell < end]
+        if len(train) >= 5 and len(test) >= 3:
+            folds.append({"train":len(train),"test":len(test),
+                "train_win":100*sum(g>0 for g in train)/len(train),
+                "test_win":100*sum(g>0 for g in test)/len(test),
+                "stressed_return":100*sum(test)/len(test)-.3})
+    if len(folds)<2:
+        return {"status":"insufficient","folds":folds}
+    count = sum(f["test"] for f in folds)
+    decay = sum((f["train_win"]-f["test_win"])*f["test"] for f in folds)/count
+    stress = sum(f["stressed_return"]*f["test"] for f in folds)/count
+    return {"status":"warning" if decay>=15 or stress<=0 else "available","folds":folds,
+            "test_trades":count,"decay_pp":decay,"stressed_return":stress}
+
+
 def style_replay(key, matrix, events, days):
     output = empty_metric(key)
     horizon = output["exit_horizon"]
     output["signals"] = sum(map(len, events.values()))
-    gains, premiums = [], []
+    gains, premiums, trades = [], [], []
     equity, peak, max_dd, last_exit = 1_000_000.0, 1_000_000.0, 0.0, -1
     for i, candidates in sorted(events.items()):
         buy, sell = i + 1, i + horizon
@@ -247,11 +269,12 @@ def style_replay(key, matrix, events, days):
                 marked = cash + units * row[1]
                 peak = max(peak, marked)
                 max_dd = max(max_dd, 1 - marked / peak)
-        net = units * sale - fees(units * sale)
+        net = units * sale - fees(units * sale, sell=True)
         equity = cash + net
         peak = max(peak, equity)
         max_dd = max(max_dd, 1 - equity / peak)
         gains.append((net - exposure - entry_fee) / (exposure + entry_fee))
+        trades.append((buy, sell, gains[-1]))
         premiums.append(premium)
         last_exit = sell
     if gains:
@@ -261,10 +284,81 @@ def style_replay(key, matrix, events, days):
                       mean_return=float(100 * values.mean()), payoff=float(wins.mean() / -losses.mean())
                       if wins.size and losses.size else None,
                       next_day_premium=float(100 * np.mean(premiums)))
+    output["walk_forward"] = walk_forward(trades, days)
     if gains or output["unresolved"]:
         output.update(annualized=math.expm1(math.log(equity / 1_000_000) * 252 / days) * 100,
                       max_drawdown=max_dd * 100)
     return output
+
+
+def intraday_replay(payload, sessions, matrix):
+    samples = payload.get("intraday_samples")
+    calendar = {day:i for i,day in enumerate(sessions)}
+    eligible = {}
+    for r in (samples[:20000] if isinstance(samples,list) else []):
+        if not isinstance(r,dict) or not base_stock(r):
+            continue
+        at, ask_at = timestamp(r.get("observed_at")), timestamp(r.get("ask_at"))
+        if not at or not ask_at or at.date()!=ask_at.date() or not 0 <= (ask_at-at).total_seconds() <=30:
+            continue
+        day, hm, ask_hm = at.date().isoformat(),at.strftime("%H:%M"),ask_at.strftime("%H:%M")
+        i=calendar.get(day)
+        if i is None or i+1>=len(sessions) or not ("09:30"<=hm<=ask_hm<="11:30" or "13:00"<=hm<=ask_hm<"14:57"):
+            continue
+        ask,lots,limit,pct=(finite(r.get(k)) for k in ("ask","ask_lots","limit_up","pct"))
+        if not ask or not 0<ask<50 or not lots or lots<1 or not lots.is_integer() or not limit or ask*(1+SLIPPAGE)>=limit-.005 or pct is None:
+            continue
+        code=r["code"]
+        if code not in matrix or i not in matrix[code] or r.get("high_position") is not False:
+            continue
+        for key,on in (("chase",hm<"14:45" and pct>4),("normal",pct<=4 and r.get("vwap_reclaimed") is True),
+                       ("tail",hm>="14:45" and r.get("engulfing") is True)):
+            if on:
+                eligible.setdefault(key,[]).append((ask_at,code,i,ask,lots))
+    wanted = {(code,sessions[i]) for rows in eligible.values() for _, code, i, _, _ in rows}
+    factors = {(s["code"],r["day"]):finite(r.get("adj_factor"))
+               for s in payload["stocks"] if wanted and isinstance(s,dict) and isinstance(s.get("code"),str)
+               and isinstance(s.get("bars"),list) for r in s["bars"] if isinstance(r,dict)
+               and isinstance(r.get("day"),str) and (s["code"],r["day"]) in wanted}
+    metrics = {}
+    for key in ("chase","normal","tail"):
+        equity=peak=1_000_000.
+        gains=[]
+        blocked=-1
+        drawdown=0.
+        pending=0
+        for _,code,i,ask,lots in sorted(eligible.get(key,[])):
+            factor=factors.get((code,sessions[i]))
+            if i<=blocked or not factor or factor<=0:
+                continue
+            prices=matrix[code]
+            purchase=ask*(1+SLIPPAGE)
+            qty=min(int(equity*ALLOCATION/(purchase*100)),int(lots))*100
+            if not qty:
+                continue
+            cost=qty*purchase+fees(qty*purchase)
+            cash=equity-cost
+            for j in range(i,len(sessions)):
+                row=prices.get(j)
+                if not row or not row[4]:
+                    continue
+                mark=qty*row[1]/factor
+                equity=cash+mark
+                if j>i and row[3]:
+                    proceeds=mark*(1-SLIPPAGE)
+                    equity=cash+proceeds-fees(proceeds,sell=True)
+                peak=max(peak,equity)
+                drawdown=max(drawdown,1-equity/peak)
+                if j>i and row[3]:
+                    gains.append((equity-cash)/cost-1)
+                    blocked=j
+                    break
+            else:
+                pending=1
+                break
+        metrics[key]={"trades":len(gains),"unresolved":pending,"win_rate":100*sum(x>0 for x in gains)/len(gains) if gains else None,
+                      "mean_return":100*sum(gains)/len(gains) if gains else None,"max_drawdown":100*drawdown if gains or pending else None}
+    return metrics
 
 
 def backtest_archive(payload, current):
@@ -274,7 +368,7 @@ def backtest_archive(payload, current):
     results = [style_replay(key, matrix, events[key], len(sessions)) for key in STYLES]
     results.sort(key=lambda row: (row["win_rate"] is None, -(row["win_rate"] or 0), row["key"]))
     return {"sessions": len(sessions), "from_day": sessions[0], "to_day": sessions[-1],
-            "universe": len(matrix), "source": safe_text(payload.get("source")), "results": results}
+            "intraday_modes": intraday_replay(payload,sessions,matrix), "universe": len(matrix), "source": safe_text(payload.get("source")), "results": results}
 
 
 def price_signal(row, current):

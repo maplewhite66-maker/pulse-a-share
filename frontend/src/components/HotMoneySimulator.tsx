@@ -2,11 +2,13 @@ import {useState} from 'react';
 import {fmt,percent,timeText,useFeed,useSaved,type Mode} from '../data';
 import {initialPaper,paperFill,type Account,type Quote} from '../style-paper';
 
-type Metric={key:string;label:string;trades:number;signals:number;unresolved:number;win_rate:number|null;annualized:number|null;
+type Walk={status:string;decay_pp?:number;stressed_return?:number;test_trades?:number};
+type WindowResult={trades:number;win_rate:number|null;mean_return:number|null;max_drawdown:number|null;unresolved:number};
+type Metric={walk_forward?:Walk;key:string;label:string;trades:number;signals:number;unresolved:number;win_rate:number|null;annualized:number|null;
   mean_return:number|null;payoff:number|null;max_drawdown:number|null;next_day_premium:number|null;exit_horizon:number};
 type Signal=Quote&{styles:string[];price:number};
 type Payload={styles:Metric[];quotes:Signal[];market_open:boolean;day:string;history_note:string|null;live_note:string|null;
-  backtest:{sessions:number;from_day:string;to_day:string;universe:number;source:string;results:Metric[]}|null};
+  backtest:{intraday_modes?:Record<string,WindowResult>;sessions:number;from_day:string;to_day:string;universe:number;source:string;results:Metric[]}|null};
 const pct=(value:number|null)=>value==null?'样本不足':percent(value);
 
 export function HotMoneySimulator({mode,revision,openChart}:{mode:Mode;revision:number;openChart:(code:string)=>void}){
@@ -32,12 +34,15 @@ export function HotMoneySimulator({mode,revision,openChart}:{mode:Mode;revision:
       <p>五套公开条件的风格模型。名称标记的是研究规则，与个人实际交易无关。</p></div><span className="badge">本机模拟</span></header>
     {data?<><div className="research-foot">{replay?`${replay.from_day} 至 ${replay.to_day} · ${replay.sessions} 个交易日 · ${replay.universe} 只 · ${replay.source||'授权档案'}`:
       data.history_note??'等待历史数据'}</div>
-    <div className="table-wrap"><table className="research-table"><thead><tr><th>风格</th><th>信号 / 成交</th><th>胜率 ↓</th><th>年化</th><th>单笔均值</th><th>盈亏比</th><th>最大回撤</th><th>次日开盘溢价</th></tr></thead>
+    <div className="table-wrap"><table className="research-table"><thead><tr><th>风格</th><th>信号 / 成交</th><th>胜率 ↓</th><th>年化</th><th>单笔均值</th><th>盈亏比</th><th>最大回撤</th><th>次日开盘溢价</th><th>滚动样本外检验</th></tr></thead>
       <tbody>{(replay?.results??data.styles).map(r=><tr key={r.key}><td><button className="plain" onClick={()=>{setStyle(r.key);setMessage('')}}>{r.label}</button></td>
         <td>{replay?`${r.signals} / ${r.trades}`:'待回测'}{r.unresolved>0&&<small className="micro">未退出 {r.unresolved} 笔</small>}</td>
         <td>{pct(r.win_rate)}</td><td>{pct(r.annualized)}</td><td>{pct(r.mean_return)}</td>
-        <td>{r.payoff==null?'样本不足':fmt(r.payoff,2)}</td><td>{pct(r.max_drawdown)}</td><td>{pct(r.next_day_premium)}</td>
+        <td>{r.payoff==null?'样本不足':fmt(r.payoff,2)}</td><td>{pct(r.max_drawdown)}</td><td>{pct(r.next_day_premium)}</td><td>{r.walk_forward?.test_trades?
+          <>{r.walk_forward.status==='warning'?'衰减预警':'已检验'} · {r.walk_forward.test_trades} 笔<br/>胜率下降 {fmt(r.walk_forward.decay_pp)} 个百分点 · 加压净收益 {fmt(r.walk_forward.stressed_return)}%</>:'样本不足'}</td>
       </tr>)}</tbody></table></div>
+    {replay?.intraday_modes&&<details className="research-foot"><summary>追涨、常规与尾盘模式回放</summary>
+      {Object.entries(replay.intraday_modes).map(([key,r])=><p key={key}>{({chase:'追涨',normal:'常规',tail:'尾盘'} as Record<string,string>)[key]} · {r.trades} 笔 · 胜率 {pct(r.win_rate)} · 单笔净收益 {pct(r.mean_return)} · 回撤 {pct(r.max_drawdown)} · 未退出 {r.unresolved} 笔</p>)}</details>}
     <div className="research-bar"><label>模拟风格<select value={style} onChange={e=>{setStyle(e.target.value);setMessage('')}}>
       {data.styles.map(r=><option key={r.key} value={r.key}>{r.label}</option>)}</select></label>
       <span>现金 ¥{fmt(account.cash)} · 已实现 ¥{fmt(account.realized)}</span>

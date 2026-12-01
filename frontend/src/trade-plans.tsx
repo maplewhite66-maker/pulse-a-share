@@ -44,6 +44,8 @@ function PlanDetail({code,mode,quote,plan,edit,draftPrice}:{
   const [budget,setBudget]=useState(plan.budget?String(plan.budget):'');
   const [allocation,setAllocation]=useState('');
   const position=summarize(plan.fills);
+  const tradingDay=todaySH();
+  const locked=plan.fills.filter(r=>r.day===tradingDay&&r.side==='buy').reduce((sum,r)=>sum+r.quantity,0);
   const planned=plan.stages.reduce((total,row)=>total+(row.side==='buy'?row.price*row.quantity:0),0);
   const cashLeft=plan.budget?plan.budget-position.basis-planned:null;
   const price=quote?.is_stale?undefined:quote?.price;
@@ -81,7 +83,7 @@ function PlanDetail({code,mode,quote,plan,edit,draftPrice}:{
     <div className="screen-summary plan-summary">
       <strong>{quote?.name??plan.fills.find(fill=>fill.reportedName)?.reportedName??code.toUpperCase()}</strong>
       <span>现价 {fmt(price)}{quote?.market_time?' · '+timeText(quote.market_time):''}</span>
-      <span>持仓 {fmt(position.shares,0)} 股</span><span>成本均价 {fmt(position.average,3)}</span>
+      <span>持仓 {fmt(position.shares,0)} 股 · 当日锁定 {fmt(locked,0)} 股 · 可卖 {fmt(Math.max(0,position.shares-locked),0)} 股</span><span>成本均价 {fmt(position.average,3)}</span>
       <span>累计费用 ¥{fmt(position.fees)}</span><span>已实现盈亏 ¥{fmt(position.realized)}</span>
       <span>浮动盈亏 ¥{fmt(price==null||!position.shares?null:price*position.shares-position.basis)}</span>
       <button className="btn" disabled={!plan.stages.length&&!plan.fills.length} onClick={exportPlan}>导出计划及台账</button>

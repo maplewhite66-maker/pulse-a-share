@@ -26,3 +26,12 @@ test('stale data does not set a baseline and closed quotes never emit a crossing
   assert.equal(track.samples.length,2);
   assert.deepEqual(track.events,[]);
 });
+
+test('a fresh downward crossing records one reduction event before the stop',()=>{
+  let track={...newTrack('sh600519'),reduce:10,lower:9};
+  track=observe(track,quote('01',11),true);
+  track=observe(track,quote('02',8,true),true);
+  track=observe(track,quote('03',9),true);
+  assert.deepEqual(track.events.map(e=>e.direction),['reduce','lower']);
+  assert.equal(observe(track,quote('03',8),true),track);
+});
