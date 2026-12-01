@@ -122,13 +122,23 @@ class Demo:
     async def stock_flow(self, code, span):
         stamp = now().replace(hour=15, minute=0, second=0, microsecond=0)
         minute = span=="minute"
+        total = 48 if minute else 180
         rows = []
-        for i in range(48):
-            t = stamp - (timedelta(minutes=(47-i)*5) if minute else timedelta(days=47-i))
+        for i in range(total):
+            t = stamp - (timedelta(minutes=(total-1-i)*5) if minute else timedelta(days=total-1-i))
             if minute and 11*60+30 < t.hour*60+t.minute < 13*60:
                 continue
-            net = round((math.sin(i/7+int(code[2:])%9)+i/38)*2.7e7)
+            net = round((math.sin(i/7+int(code[2:])%9)+i/max(38, total))*2.7e7)
             rows.append({"t": t.isoformat() if minute else t.date().isoformat(), "main_net":net})
+        return wrap(rows)
+
+    async def sector_flow_day(self, board):
+        stamp = now().replace(hour=15, minute=0, second=0, microsecond=0)
+        seed = int(board[2:]) if board[2:].isdigit() else 1
+        rows = []
+        for i in range(180):
+            t = (stamp - timedelta(days=179-i)).date().isoformat()
+            rows.append({"t": t, "main_net": round((math.cos(i/9+seed%7)+0.15)*1.2e8)})
         return wrap(rows)
 
     async def pool(self, day, kind):

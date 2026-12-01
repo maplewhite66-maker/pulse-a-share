@@ -149,8 +149,8 @@ def daily_flows(packet, snapshot, sessions, current):
 
 
 class CapitalProfiler:
-    def __init__(self, market, inputs):
-        self.market, self.inputs = market, inputs
+    def __init__(self, market, inputs, archive=None):
+        self.market, self.inputs, self.archive = market, inputs, archive
 
     async def report(self, code, current):
         (snapshot, error), quote_packet, flow_packet = await asyncio.gather(
@@ -162,6 +162,10 @@ class CapitalProfiler:
         snapshot = snapshot or {}
         sessions, reports = clean_disclosures(snapshot, current)
         day = current.date().isoformat()
+        if self.archive and not flow_packet.get("data"):
+            archived_rows = self.archive.stock_series(code, cutoff_day=day)
+            if archived_rows:
+                flow_packet = {"data": archived_rows, "is_stale": False, "source": "新浪财经历史资金档案（180日）"}
         today = next((report for report in reports if report["day"] == day), None)
         features = snapshot.get("features")
         if not isinstance(features, dict) or not present_time(features.get("observed_at"), current):
@@ -185,10 +189,15 @@ class CapitalProfiler:
         for key in ("main_net", "large_net", "super_net", "dark_net", "northbound_net"):
             values = [row[key] for row in flows if row[key] is not None]
             totals[key] = {"amount": sum(values) if values else None, "days": len(values)}
+        history_180d = (
+            self.archive.stock_summary(code, cutoff_day=day, live_rows=flow_packet.get("data") if not flow_packet.get("is_stale") else None)
+            if self.archive else None
+        )
         return {"code": code, "as_of": current.isoformat(), **model,
                 "evidence_state": "today_disclosure" if today else "historical_inference" if recent or features else "insufficient",
                 "latest_report": reports[0] if reports else None, "today_report": today,
                 "disclosed_days_20": sum(r["day"] in sessions[-20:] for r in reports),
                 "seats_60_days": len(reports), "obi": obi, "flows": flows, "totals": totals,
+                "history_180d": history_180d,
                 "source": safe_text(snapshot.get("source")), "input_status": error,
                 "daily_flow_stale": bool(flow_packet.get("is_stale"))}

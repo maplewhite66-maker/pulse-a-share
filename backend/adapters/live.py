@@ -119,12 +119,13 @@ class Live:
         self.cninfo_orgs = {}
         self.cninfo_lock = asyncio.Lock()
 
-    async def get(self, url, params=None, *, referer=None):
+    async def get(self, url, params=None, *, referer=None, timeout=None):
         headers = {"Referer": referer or url}
+        extra = {"timeout": timeout} if timeout is not None else {}
         failure = "上游不可用"
         for attempt in range(2):
             try:
-                result = await self.http.get(url, params=params, headers=headers)
+                result = await self.http.get(url, params=params, headers=headers, **extra)
                 result.raise_for_status()
                 return result
             except httpx.HTTPStatusError as exc:
@@ -369,13 +370,53 @@ class Live:
         return response(list(rows.values()), "东方财富沪深北 A 股" if is_market else "东方财富板块成分",
                         source_url, max(stamps, default=None), "上游延时入口" if "push2delay" in source_url else None)
 
+    async def _sina_stock_flow_day(self, code):
+        url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs"
+        raw = await self.get(
+            url,
+            {"page": 1, "num": 180, "sort": "opendate", "asc": 0, "daima": code},
+            referer="https://finance.sina.com.cn/",
+        )
+        payload = raw.json()
+        if not isinstance(payload, list) or not payload:
+            raise Unavailable("新浪财经 · 无个股历史资金数据")
+        rows = {}
+        for item in payload:
+            t = date.fromisoformat(str(item.get("opendate") or "")).isoformat()
+            main_net = number(item.get("r0_net"))
+            net_amount = number(item.get("netamount"))
+            sector_net = number(item.get("cate_na"))
+            if main_net is None:
+                continue
+            rows[t] = {
+                "t": t,
+                "main_net": round(main_net, 2),
+                "small_net": round(net_amount - main_net, 2) if net_amount is not None else None,
+                "mid_net": None,
+                "large_net": None,
+                "super_net": round(main_net, 2),
+                "sector_net": round(sector_net, 2) if sector_net is not None else None,
+            }
+        ordered = [rows[k] for k in sorted(rows)][-180:]
+        if not ordered:
+            raise Unavailable("新浪财经 · 无有效个股历史资金数据")
+        return response(ordered, "新浪财经个股资金（180日）", url, ordered[-1]["t"], "各交易日主力净额，单位元")
+
     async def stock_flow(self, code, span):
         url = FLOW if span == "minute" else FLOW_DAY
         market = {"sh": 1, "sz": 0, "bj": 0}[code[:2]]
         params = {"secid": f"{market}.{code[2:]}", "fields1": "f1,f2,f3,f7",
                   "fields2": "f51,f52,f53,f54,f55,f56,f57"}
-        params.update({"klt": 1, "lmt": 0} if span == "minute" else {"lmt": 120})
-        payload = await self.em_get(url, params)
+        params.update({"klt": 1, "lmt": 0} if span == "minute" else {"lmt": 180})
+        try:
+            payload = await self.em_get(url, params)
+        except Unavailable as primary_err:
+            if span == "day" and not code.startswith("bj"):
+                try:
+                    return await self._sina_stock_flow_day(code)
+                except Exception:
+                    raise primary_err from None
+            raise
         node = payload.get("data") or {}
         if str(node.get("code")) != code[2:] or str(node.get("market")) != str(market):
             raise Unavailable("东方财富 · 资金流证券代码或市场不符")
@@ -398,8 +439,27 @@ class Live:
             raise Unavailable("东方财富 · 分时资金流混入多个交易日")
         if not rows or rows[-1]["main_net"] is None:
             raise Unavailable("东方财富 · 无个股主力资金数据")
-        note = "当日累计净额，单位元；东方财富延时入口" if span == "minute" else "各交易日净额，单位元"
+        note = "当日累计净额，单位元；东方财富延时入口" if span == "minute" else "近180交易日净额，单位元"
         return response(rows, "东方财富个股资金", payload["_source_url"], rows[-1]["t"], note)
+
+    async def sector_flow_day(self, board):
+        params = {"secid": f"90.{board}", "fields1": "f1,f2,f3,f7",
+                  "fields2": "f51,f52,f53,f54,f55,f56,f57", "lmt": 180}
+        payload = await self.em_get(FLOW_DAY, params)
+        node = payload.get("data") or {}
+        if str(node.get("code")) != board:
+            raise Unavailable("东方财富 · 板块资金代码不符")
+        rows = {}
+        for raw in node.get("klines") or []:
+            t, *values = raw.split(",")
+            if len(values) < 5:
+                continue
+            day = date.fromisoformat(t[:10]).isoformat()
+            rows[day] = {"t": day, **dict(zip(("main_net", "small_net", "mid_net", "large_net", "super_net"), map(number, values)))}
+        ordered = [rows[k] for k in sorted(rows) if rows[k]["main_net"] is not None][-180:]
+        if not ordered:
+            raise Unavailable("东方财富 · 无板块日级主力资金数据")
+        return response(ordered, "东方财富板块日级资金（180日）", payload["_source_url"], ordered[-1]["t"], "近180交易日板块主力净额，单位元")
 
     async def pool(self, day, kind):
         endpoint, sort = {"up": ("getTopicZTPool", "fbt:asc"), "down": ("getTopicDTPool", "fund:asc"),

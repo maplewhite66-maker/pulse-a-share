@@ -231,27 +231,77 @@ class Premarket:
                 self.db.execute("INSERT INTO premarket_reports VALUES (?,?,?)", (day,report["generated_at"],json.dumps(report,ensure_ascii=False,allow_nan=False)))
         self._stamp = None
 
+    async def _sina_headlines(self, current, start):
+        provider = self.market.providers["live"]
+        sina_url = "https://zhibo.sina.com.cn/api/zhibo/feed"
+        rows = {}
+        oldest = current
+        for page in range(1, 5):
+            try:
+                raw = await provider.get(
+                    sina_url,
+                    {"page": page, "page_size": 100, "zhibo_id": 152, "tag_id": 0, "dire": "f", "dpc": 1},
+                    referer="https://finance.sina.com.cn/7x24/",
+                    timeout=8.0,
+                )
+                items = (((raw.json().get("result") or {}).get("data") or {}).get("feed") or {}).get("list")
+            except (Unavailable, ValueError, AttributeError) as exc:
+                if page == 1:
+                    raise Unavailable("华尔街见闻与新浪7×24备用快讯均暂不可用") from exc
+                break
+            if not isinstance(items, list) or not items:
+                if page == 1:
+                    raise Unavailable("新浪 7×24 快讯返回格式异常")
+                break
+            for item in items:
+                try:
+                    stamp = datetime.strptime(item["create_time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=SH)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                oldest = min(oldest, stamp)
+                text = unescape(HTML_TAG_RE.sub("", item.get("rich_text") or "")).strip()
+                if start <= stamp <= current and WORLD.search(text):
+                    key = "sina-" + str(item.get("id"))
+                    raw_url = item.get("docurl") or ""
+                    parts = urlsplit(raw_url)
+                    host = parts.hostname or ""
+                    safe_url = (
+                        raw_url if parts.scheme == "https" and (
+                            host in {"sina.com.cn", "sina.cn"} or host.endswith((".sina.com.cn", ".sina.cn"))
+                        ) else "https://finance.sina.com.cn/7x24/"
+                    )
+                    rows[key] = {"id": key, "title": text[:140], "time": stamp.isoformat(),
+                                 "url": safe_url, "importance": None}
+            if oldest <= start:
+                break
+        selected = sorted(rows.values(), key=lambda r: r["time"], reverse=True)
+        return response({"items": selected[:15], "window_start": start.isoformat(),
+                         "complete_window": oldest <= start, "matched": len(selected)},
+                        "新浪财经 7×24（备用源）", "https://finance.sina.com.cn/7x24/",
+                        selected[0]["time"] if selected else None,
+                        "华尔街见闻超时后切换新浪7×24全球快讯关键词匹配，非完整新闻检索")
+
     async def headlines(self, current):
         provider = self.market.providers["live"]
         rows = {}
         cursor = None
         start = datetime.combine(current.date() - timedelta(days=1), time(15), SH)
         oldest = current
-        # At most 4 serialized pages; retain verified earlier pages if a later page times out.
-        for page in range(4):
-            params = {"channel": "global-channel", "limit": 100}
+        # Use 50-item pages (~85KB) so trans-Pacific cloud reads stay well within timeout; retain earlier pages on partial timeout.
+        for page in range(6):
+            params = {"channel": "global-channel", "limit": 50}
             if cursor:
                 params["cursor"] = cursor
             try:
-                async with asyncio.timeout(5):
-                    data = (await provider.get(NEWS, params)).json()
-            except (TimeoutError, Unavailable, ValueError) as exc:
+                async with asyncio.timeout(9):
+                    data = (await provider.get(NEWS, params, referer="https://wallstreetcn.com/live/global", timeout=8.5)).json()
+            except (TimeoutError, Unavailable, ValueError):
                 if page == 0:
-                    raise Unavailable(str(exc) if isinstance(exc, Unavailable) else "华尔街见闻 · 请求超时") from exc
+                    return await self._sina_headlines(current, start)
                 break
             if data.get("code") != 20000 or not isinstance(data.get("data", {}).get("items"), list):
                 if page == 0:
-                    raise Unavailable("华尔街见闻 · 全球快讯格式异常")
+                    return await self._sina_headlines(current, start)
                 break
             node = data["data"]
             for item in node["items"]:
@@ -275,7 +325,7 @@ class Premarket:
         return response({"items": selected[:15], "window_start": start.isoformat(),
                          "complete_window": oldest <= start, "matched": len(selected)},
                         "华尔街见闻 §5.4", NEWS, selected[0]["time"] if selected else None,
-                        "最近最多400条全球快讯中的国际及行业线索，非完整新闻检索")
+                        "最近最多300条全球快讯中的国际及行业线索，非完整新闻检索")
 
     async def generate(self, current=None, *, supplement=False, min_improvement=0):
         current = (current or now()).astimezone(SH)

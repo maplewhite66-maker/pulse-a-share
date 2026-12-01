@@ -570,5 +570,148 @@ class SpeedPoolAndStrategyTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(enriched[-1]["ma20"], sum(b["close"] for b in bars[-20:]) / 20, places=2)
 
 
+class FundFlowArchiveAnd180DayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_180d_archive_bundle_sqlite_meta_and_point_in_time_causality(self):
+        import sqlite3
+        from backend.services.capital_profiler import CapitalProfiler
+        from backend.services.fund_flow_archive import FundFlowArchive
+        from backend.services.strategy_inputs import StrategyInputs
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            archive = FundFlowArchive(conn)
+            meta = archive.status()
+            self.assertTrue(meta["available"])
+            self.assertEqual(meta["window_days"], 180)
+            self.assertEqual(meta["from_day"], "2026-03-10")
+            self.assertEqual(meta["to_day"], "2026-12-01")
+            self.assertGreaterEqual(meta["sector_count"], 150)
+            self.assertGreaterEqual(meta["stock_count"], 200)
+            self.assertGreaterEqual(meta["point_count"], 70000)
+
+            db_row = conn.execute(
+                "SELECT window_days, sector_count, stock_count, point_count, sha256 FROM fund_flow_archive_meta WHERE id=1"
+            ).fetchone()
+            self.assertEqual(db_row, (180, meta["sector_count"], meta["stock_count"], meta["point_count"], meta["sha256"]))
+
+            # Strict point-in-time causality: cutoff_day must block all sessions after 2026-06-30.
+            cutoff = "2026-06-30"
+            series_cut = archive.stock_series("sh600519", cutoff_day=cutoff)
+            self.assertTrue(series_cut)
+            self.assertTrue(all(r["t"] <= cutoff for r in series_cut))
+
+            rank_cut = archive.rankings(kind="stock", window=20, order="inflow", cutoff_day=cutoff)
+            self.assertEqual(rank_cut["status"], "available")
+            self.assertLessEqual(rank_cut["as_of"], cutoff)
+            self.assertTrue(all(item["as_of"] <= cutoff for item in rank_cut["items"]))
+
+            summary = archive.stock_summary("sh600519")
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["covered_days"], 180)
+            self.assertEqual(set(summary["windows"].keys()), {"5", "20", "60", "180"})
+            self.assertIsNotNone(summary["resonance_days_20"])
+
+            # CapitalProfiler exposes history_180d and falls back to 180d archive flows when live feed fails.
+            market = Market(Cache(":memory:"), object())
+            market.clock = AsyncMock(return_value={"latest_day": "2026-12-01", "time": "2026-12-01T15:30:00+08:00"})
+            market.quotes = AsyncMock(return_value={"data": [{"code": "sh600519", "name": "贵州茅台", "price": 1450.0, "is_stale": False}]})
+            market.bars = AsyncMock(return_value={"data": {"items": []}, "is_stale": True})
+            market.get = AsyncMock(return_value={"data": None, "is_stale": True, "error": "upstream down"})
+            try:
+                profiler = CapitalProfiler(market, StrategyInputs(None), archive=archive)
+                rep = await profiler.report("sh600519", datetime(2026, 12, 1, 15, 30, tzinfo=SH))
+                self.assertEqual(rep["history_180d"]["covered_days"], 180)
+                self.assertEqual(len(rep["flows"]), 5)
+            finally:
+                await market.close()
+        finally:
+            conn.close()
+
+    async def test_live_180d_stock_flow_fallback_and_sector_flow_day(self):
+        seen_params = {}
+        fail_sina = False
+
+        def upstream(req):
+            if "push2his.eastmoney.com" in str(req.url):
+                secid = req.url.params.get("secid", "")
+                seen_params[secid] = dict(req.url.params)
+                if secid == "90.BK0477":
+                    return httpx.Response(200, json={
+                        "data": {
+                            "code": "BK0477",
+                            "klines": [
+                                "2026-11-28,-120000000,50000000,70000000,-40000000,-80000000",
+                                "2026-12-01,260000000,-110000000,-150000000,90000000,170000000",
+                            ],
+                        }
+                    })
+                return httpx.Response(503)
+            if "MoneyFlow.ssl_qsfx_zjlrqs" in str(req.url):
+                seen_params["sina"] = dict(req.url.params)
+                if fail_sina:
+                    return httpx.Response(503)
+                return httpx.Response(200, json=[
+                    {"opendate": "2026-12-01", "r0_net": "185000000.5", "netamount": "210000000.0", "cate_na": "520000000"},
+                    {"opendate": "2026-11-28", "r0_net": "-45000000.0", "netamount": "-30000000.0", "cate_na": "-120000000"},
+                ])
+            return httpx.Response(503)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+            provider = Live(http, 0)
+            res = await provider.stock_flow("sh600519", "day")
+            self.assertEqual(seen_params["1.600519"]["lmt"], "180")
+            self.assertEqual(seen_params["sina"]["num"], "180")
+            self.assertEqual(seen_params["sina"]["daima"], "sh600519")
+            self.assertEqual([r["t"] for r in res["data"]], ["2026-11-28", "2026-12-01"])
+            self.assertEqual(res["data"][-1]["sector_net"], 520000000.0)
+
+            provider.em_cooldowns.clear()
+            sec_res = await provider.sector_flow_day("BK0477")
+            self.assertEqual(seen_params["90.BK0477"]["lmt"], "180")
+            self.assertEqual([r["t"] for r in sec_res["data"]], ["2026-11-28", "2026-12-01"])
+            self.assertEqual(sec_res["data"][-1]["main_net"], 260000000.0)
+
+            provider.em_cooldowns.clear()
+            fail_sina = True
+            with self.assertRaises(Unavailable) as ctx:
+                await provider.stock_flow("sh600519", "day")
+            self.assertIn("eastmoney.com", str(ctx.exception))
+
+    def test_fund_flow_archive_and_sector_day_api_routes(self):
+        def upstream(req):
+            if "szse.cn" in str(req.url):
+                return httpx.Response(200, json={"data": [{"jyrq": "2026-12-01", "jybz": "1"}]})
+            return httpx.Response(503)
+
+        with patch.dict(os.environ, {
+            "PULSE_ALLOWED_HOSTS": "pulse.example.com",
+            "PULSE_SCHEDULER": "0",
+            "PULSE_MONITOR": "0",
+            "PULSE_PAPER_CLOUD": "0",
+        }):
+            app = create_app(database=":memory:", transport=httpx.MockTransport(upstream), access="cloud")
+            with TestClient(app, base_url="https://pulse.example.com", client=("198.51.100.9", 50000)) as client:
+                self.assertEqual(client.get("/api/fund-flow/archive?window=42").status_code, 422)
+                ind = client.get("/api/fund-flow/archive?kind=industry&window=180&order=inflow")
+                self.assertEqual(ind.status_code, 200)
+                body = ind.json()["data"]
+                self.assertEqual(body["status"], "available")
+                self.assertEqual(body["window"], 180)
+                self.assertEqual(body["meta"]["window_days"], 180)
+                self.assertTrue(body["items"])
+
+                stk = client.get("/api/fund-flow/archive?target=sh600519")
+                self.assertEqual(stk.status_code, 200)
+                sdata = stk.json()["data"]
+                self.assertEqual(sdata["status"], "available")
+                self.assertEqual(len(sdata["series"]), 180)
+                self.assertEqual(sdata["summary"]["covered_days"], 180)
+
+                sample_name = body["items"][0]["name"]
+                sec = client.get(f"/api/sectors/fund-flow?board=BK0477&span=day&name={sample_name}")
+                self.assertEqual(sec.status_code, 200)
+                self.assertEqual(len(sec.json()["data"]), 180)
+
+
 if __name__ == "__main__":
     unittest.main()

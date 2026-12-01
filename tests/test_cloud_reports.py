@@ -324,6 +324,28 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await market.close()
 
+        def sina_fallback(req):
+            if "zhibo.sina.com.cn" in str(req.url):
+                return httpx.Response(200, json={
+                    "result": {"data": {"feed": {"list": [{
+                        "id": 901,
+                        "create_time": "2026-11-11 07:45:00",
+                        "rich_text": "美联储利率政策与黄金市场波动",
+                        "docurl": "https://finance.sina.cn/7x24/2026-11-11/detail-test.d.html",
+                    }]}}}
+                })
+            return httpx.Response(504)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(sina_fallback)) as http:
+            market = Market(Cache(":memory:"), Live(http))
+            engine = Premarket(market, object())
+            try:
+                backup = await engine.headlines(datetime(2026, 11, 11, 8, 0, tzinfo=SH))
+                self.assertEqual(backup["source"], "新浪财经 7×24（备用源）")
+                self.assertEqual(backup["data"]["items"][0]["id"], "sina-901")
+            finally:
+                await market.close()
+
     def test_sina_fx_cnh_and_single_bar_yahoo_chart_pct(self):
         from backend.services.global_market import parse_chart
         raw_fx = 'var hq_str_fx_susdcnh="08:00:05,6.667100,6.667700,6.652300,182,6.652200,6.668200,6.650000,6.667100,离岸人民币,0.22,0.0148,0.0027,,6.9957,6.6427,,2026-11-11";'

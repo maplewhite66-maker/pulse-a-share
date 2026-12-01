@@ -59,11 +59,30 @@ export const PriceChart=memo(function PriceChart({bars,view,period,volumeUnit,si
 });
 
 export const FlowChart=memo(function FlowChart({rows,label}:{rows:Flow[];label:string}){
-  const option=useMemo<EChartsCoreOption>(()=>({
-    animation:false,tooltip,grid:{left:42,right:14,top:16,bottom:25},
-    xAxis:{type:'category',data:rows.map(r=>r.t.length===10?r.t.slice(5):r.t.slice(5,10)+' '+r.t.slice(11,16)),axisLabel:labels,axisLine:{lineStyle:{color:line}}},
-    yAxis:{type:'value',axisLabel:labels,splitLine},series:[{name:'主力净额（亿元）',type:'line',symbol:'none',data:rows.map(r=>r.main_net==null?null:+(r.main_net/1e8).toFixed(3)),
-      lineStyle:{color:teal,width:1.8},itemStyle:{color:teal},areaStyle:{color:'#27d8a821'}}],
-  }),[rows]);
+  const option=useMemo<EChartsCoreOption>(()=>{
+    const daily=rows.length>1&&rows.every(r=>r.t.length===10);
+    if(!daily){
+      return {
+        animation:false,tooltip,grid:{left:42,right:14,top:16,bottom:25},
+        xAxis:{type:'category',data:rows.map(r=>r.t.length===10?r.t.slice(5):r.t.slice(5,10)+' '+r.t.slice(11,16)),axisLabel:labels,axisLine:{lineStyle:{color:line}}},
+        yAxis:{type:'value',axisLabel:labels,splitLine},
+        dataZoom:[{type:'inside',zoomOnMouseWheel:true,moveOnMouseMove:true}],
+        series:[{name:'主力净额（亿元）',type:'line',symbol:'none',data:rows.map(r=>r.main_net==null?null:+(r.main_net/1e8).toFixed(3)),
+          lineStyle:{color:teal,width:1.8},itemStyle:{color:teal},areaStyle:{color:'#27d8a821'}}],
+      };
+    }
+    let acc=0;
+    const cum=rows.map(r=>{acc+=(r.main_net??0)/1e8;return +acc.toFixed(3)});
+    return {
+      animation:false,tooltip,grid:{left:42,right:44,top:16,bottom:25},
+      xAxis:{type:'category',data:rows.map(r=>r.t.slice(5)),axisLabel:labels,axisLine:{lineStyle:{color:line}}},
+      yAxis:[{type:'value',axisLabel:labels,splitLine},{type:'value',position:'right',axisLabel:labels,splitLine:{show:false}}],
+      dataZoom:[{type:'inside',zoomOnMouseWheel:true,moveOnMouseMove:true}],
+      series:[
+        {name:'单日主力净额（亿元）',type:'bar',barMaxWidth:8,data:rows.map(r=>r.main_net==null?null:{value:+(r.main_net/1e8).toFixed(3),itemStyle:{color:(r.main_net??0)>=0?red:green}})},
+        {name:'区间累计净额（亿元）',type:'line',yAxisIndex:1,symbol:'none',data:cum,lineStyle:{color:'#efb16e',width:1.6},itemStyle:{color:'#efb16e'}},
+      ],
+    };
+  },[rows]);
   return <Canvas label={label} option={option}/>;
 });

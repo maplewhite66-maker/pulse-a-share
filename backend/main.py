@@ -35,6 +35,7 @@ from backend.services.hourly import HourlyScanner
 from backend.services.paper import PaperAccount
 from backend.services.global_market import GlobalMarket
 from backend.services.fund_flow import describe_flow
+from backend.services.fund_flow_archive import FundFlowArchive
 from backend.services.ground_volume_engine import GroundVolumeEngine
 from backend.services.strategy_inputs import StrategyInputs
 from backend.services.sector_live_flow import SectorLiveFlow
@@ -602,8 +603,11 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
                 app.state.market, ground_volume_root if ground_volume_root is not None else os.getenv("PULSE_GROUND_VOLUME_DIR")
             )
             inputs = StrategyInputs(strategy_root if strategy_root is not None else os.getenv("PULSE_ADVANCED_DATA_DIR"))
+            app.state.flow_archive = FundFlowArchive(store.db)
+            if transport is None:
+                app.state.flow_archive.ensure_loaded()
             app.state.sector_live = SectorLiveFlow(app.state.market, enabled=os.getenv("PULSE_SECTOR_FLOW",os.getenv("PULSE_SCHEDULER","0")) == "1", inputs=inputs)
-            app.state.capital_profiler = CapitalProfiler(app.state.market, inputs)
+            app.state.capital_profiler = CapitalProfiler(app.state.market, inputs, archive=app.state.flow_archive if transport is None else None)
             app.state.hot_money = HotMoneySimulator(inputs)
             app.state.pulse_v4 = PulseV4Strategy(app.state.sector_live, app.state.hot_money, app.state.ground_volume)
             app.state.daily_lhb = DailyLhb(app.state.market, enabled=os.getenv("PULSE_LHB_SCHEDULER", os.getenv("PULSE_SCHEDULER", "0")) == "1")
@@ -899,6 +903,22 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
         if mode == "demo":
             return await job
         packet, clock = await asyncio.gather(job, market.clock(mode))
+        if span == "day" and transport is None:
+            archive = req.app.state.flow_archive
+            cutoff = clock["latest_day"] or clock["time"][:10]
+            merged = archive.merge_stock_daily(code, packet.get("data"), cutoff)
+            if merged:
+                meta = archive.status()
+                up_to_date = bool(clock["latest_day"] and merged[-1]["t"] == clock["latest_day"])
+                packet = {
+                    **packet,
+                    "data": merged,
+                    "source": packet.get("source") or meta.get("source") or "新浪财经个股资金（180日）",
+                    "source_url": packet.get("source_url") or meta.get("source_url"),
+                    "market_time": merged[-1]["t"],
+                    "is_stale": False if (not packet.get("error") or up_to_date) else packet.get("is_stale", True),
+                    "error": None if (not packet.get("error") or up_to_date) else packet.get("error"),
+                }
         return describe_flow(packet, clock, span)
 
     @api.get("/api/sectors/ranking")
@@ -907,11 +927,88 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
 
     @api.get("/api/sectors/fund-flow")
     async def sector_flow(req:Request,mode:Mode="live",kind:Kind="industry",period:Span="today",order:Direction="inflow",
-                          board:str|None=Query(None,pattern=r"^BK[0-9]{4}$")):
+                          board:str|None=Query(None,pattern=r"^BK[0-9]{4}$"),
+                          span:Literal["minute","day"]="minute",
+                          name:str|None=Query(None,max_length=50)):
+        market = svc(req)
         if board is None:
-            return await svc(req).sectors(mode,kind,period,order)
-        data = svc(req).sector_history(mode,board,kind,period,order)
-        return svc(req).local(mode,data,"Pulse 采集快照")
+            return await market.sectors(mode,kind,period,order)
+        if span == "minute":
+            data = market.sector_history(mode,board,kind,period,order)
+            return market.local(mode,data,"Pulse 采集快照")
+        if mode == "demo":
+            return await market.get("demo", "sector_flow_day", 300, board)
+        packet, clock = await asyncio.gather(market.get("live", "sector_flow_day", 900, board), market.clock("live"))
+        if packet.get("data"):
+            return packet
+        board_name = name
+        if not board_name:
+            cached = market.cache.lookup(f"live:sectors:{kind}:{period}:{order}")
+            if cached and cached[1].get("data"):
+                hit = next((r for r in cached[1]["data"].get("items") or [] if r.get("code") == board), None)
+                board_name = hit.get("name") if hit else None
+        cutoff = clock["latest_day"] or clock["time"][:10]
+        sec, rows = req.app.state.flow_archive.sector_series(board=board, name=board_name, cutoff_day=cutoff)
+        if rows:
+            meta = req.app.state.flow_archive.status()
+            return {
+                **market.local("live", rows, meta.get("source") or "新浪财经板块资金（180日）"),
+                "source_url": meta.get("source_url"),
+                "market_time": rows[-1]["t"],
+            }
+        return packet
+
+    @api.get("/api/fund-flow/archive")
+    async def fund_flow_archive(
+        req: Request,
+        mode: Mode = "live",
+        kind: Literal["industry", "concept", "stock"] = "industry",
+        window: int = Query(20, ge=5, le=180),
+        order: Direction = "inflow",
+        limit: int = Query(30, ge=1, le=100),
+        target: str | None = Query(None, pattern=r"^[a-zA-Z0-9_-]{1,32}$"),
+    ):
+        if window not in (5, 20, 60, 180):
+            raise HTTPException(422, "仅支持 5 / 20 / 60 / 180 交易日窗口")
+        market = svc(req)
+        if mode == "demo":
+            return market.local(mode, {"status": "live_only", "items": [], "meta": {"available": False}}, "Pulse 180日资金档案")
+        clock = await market.clock("live", wait=False)
+        cutoff = clock["latest_day"] or clock["time"][:10]
+        archive = req.app.state.flow_archive
+        if target:
+            norm_stock = None
+            try:
+                norm_stock = live.symbol(target)
+            except ValueError:
+                norm_stock = None
+            if norm_stock and archive.ensure_loaded() and norm_stock in archive.stocks:
+                series = archive.stock_series(norm_stock, cutoff)
+                summary = archive.stock_summary(norm_stock, cutoff)
+                meta = archive.status()
+                pkt = market.local(mode, {"status": "available", "kind": "stock", "summary": summary, "series": series, "meta": meta},
+                                   meta.get("source", "Pulse 180日资金档案"))
+                pkt["source_url"] = meta.get("source_url")
+                pkt["market_time"] = series[-1]["t"] if series else None
+                return pkt
+            sec, rows = archive.sector_series(board=target, cutoff_day=cutoff)
+            meta = archive.status()
+            pkt = market.local(mode, {
+                "status": "available" if rows else "empty",
+                "kind": sec["kind"] if sec else kind,
+                "sector": {k: sec.get(k) for k in ("id", "name", "em_code", "leader_code", "leader_name")} if sec else None,
+                "series": rows,
+                "meta": meta,
+            }, meta.get("source", "Pulse 180日资金档案"))
+            pkt["source_url"] = meta.get("source_url")
+            pkt["market_time"] = rows[-1]["t"] if rows else None
+            return pkt
+        data = archive.rankings(kind=kind, window=window, order=order, cutoff_day=cutoff, limit=limit)
+        meta = data.get("meta") or {}
+        pkt = market.local(mode, data, meta.get("source") or "Pulse 180日资金档案")
+        pkt["source_url"] = meta.get("source_url")
+        pkt["market_time"] = data.get("as_of")
+        return pkt
 
     @api.get("/api/sectors/{board}/roles")
     async def roles(req:Request,board:str,mode:Mode="live",kind:Kind="industry",period:Span="today",order:Direction="inflow"):

@@ -100,12 +100,20 @@ const flowStatus:Record<string,string>={intraday:'盘中快照',lunch:'午间保
 function StockFlowSummary({packet}:{packet:Packet<Flow[]>|null}){
   const meta=packet?.flow;
   if(!meta)return null;
-  const latest=packet.data?.at(-1);
+  const rows=packet.data??[];
+  const latest=rows.at(-1);
+  const sumDays=(n:number)=>rows.slice(-n).reduce((s,r)=>s+(r.main_net??0),0);
+  const winDays=(n:number)=>{const sub=rows.slice(-n);return sub.filter(r=>(r.main_net??0)>0).length+'/'+sub.length};
   return <div className="research-bar">
     <span>{meta.trade_day??'日期待确认'} · {flowStatus[meta.state]??meta.state} · {meta.point_count} 点</span>
     {meta.delay_endpoint&&<span className="muted">延时入口</span>}
-    <span>主力净额 {fmt(latest?.main_net)} 元 · {meta.cumulative?'当日累计':'日净额'}</span>
-    <span className="muted">大单 {fmt(latest?.large_net)} 元 · 超大单 {fmt(latest?.super_net)} 元</span>
+    <span>主力净额 {meta.cumulative?fmt(latest?.main_net)+' 元':money(latest?.main_net,true)} · {meta.cumulative?'当日累计':'最新日净额'}</span>
+    {!meta.cumulative&&rows.length>1?<>
+      <span>近5日 <b className={tone(sumDays(5))}>{money(sumDays(5),true)}</b> ({winDays(5)})</span>
+      <span>近20日 <b className={tone(sumDays(20))}>{money(sumDays(20),true)}</b> ({winDays(20)})</span>
+      {rows.length>=25&&<span>近60日 <b className={tone(sumDays(60))}>{money(sumDays(60),true)}</b></span>}
+      {rows.length>=65&&<span>近{Math.min(180,rows.length)}日 <b className={tone(sumDays(180))}>{money(sumDays(180),true)}</b> ({winDays(180)})</span>}
+    </>:<span className="muted">大单 {fmt(latest?.large_net)} 元 · 超大单 {fmt(latest?.super_net)} 元</span>}
     {meta.cumulative&&meta.state==='closed_session'&&<span className="muted">{meta.complete?'全天序列':'分钟覆盖不全'}</span>}
   </div>;
 }
@@ -166,7 +174,7 @@ function App(){
   const [view,setView]=useState<'kline'|'line'|'macd'|'rsi'|'micro'>('kline');
   const [kind,setKind]=useState('industry'),[span,setSpan]=useState('today'),[order,setOrder]=useState('inflow');
   const [sectorView,setSectorView]=useState('table'),[board,setBoard]=useState<string|null>(null);
-  const [flowSpan,setFlowSpan]=useState('minute'),[detail,setDetail]=useState('summary');
+  const [flowSpan,setFlowSpan]=useState('minute'),[boardFlowSpan,setBoardFlowSpan]=useState<'day'|'minute'>('day'),[detail,setDetail]=useState('summary');
   const [input,setInput]=useState(''),[watchError,setWatchError]=useState('');
   const [revision,setRevision]=useState(0),[settings,setSettings]=useState(false),[activeNav,setActiveNav]=useState<string>(()=>researchPage(location.hash.slice(1))??'top');
   const [audio,setAudio]=useState(false),[notify,setNotify]=useState(false);
@@ -203,20 +211,20 @@ function App(){
   const stockFlow=useFeed<Flow[]>(inOverview&&showPanel('price')&&stockSelected&&detail==='flow'?qpath+'/fund-flow?span='+flowSpan:null,mode,clock?.active?90_000:300_000,revision);
   const search='kind='+kind+'&period='+span+'&order='+order;
   const ranking=useFeed<Ranking>(inOverview&&showPanel('sectors')?'/api/sectors/ranking?'+search:null,mode,clock?.tail?60_000:clock?.active?90_000:300_000,revision);
+  const rows=ranking?.data?.items??[];
+  const sector=rows.find(s=>s.code===board);
   const role=useFeed<RoleData>(inOverview&&showPanel('sectors')&&board?'/api/sectors/'+board+'/roles?'+search:null,mode,300_000,revision);
-  const sectorFlow=useFeed<Flow[]>(inOverview&&showPanel('sectors')&&board?'/api/sectors/fund-flow?'+search+'&board='+board:null,mode,90_000,revision);
+  const sectorFlow=useFeed<Flow[]>(inOverview&&showPanel('sectors')&&board?'/api/sectors/fund-flow?'+search+'&board='+board+'&span='+boardFlowSpan+(sector?.name?'&name='+encodeURIComponent(sector.name):''):null,mode,boardFlowSpan==='day'?300_000:90_000,revision);
   const mood=useFeed<Mood>(inOverview&&showPanel('mood')?'/api/market/sentiment':null,mode,90_000,revision);
   const tail=useFeed<Tail>(inOverview&&showPanel('tail')?'/api/tail?codes='+watched:null,mode,clock?.tail?15_000:90_000,revision);
   const news=useFeed<News[]>(inOverview&&showPanel('news')?(newsTab==='news'?'/api/news':qpath+'/announcements'):null,mode,newsTab==='news'?180_000:600_000,revision);
   const rules=new URLSearchParams(Object.entries(thresholds).map(([k,v])=>[k,String(v)]));
   const pollAlerts=(inOverview&&showPanel('alerts'))||audio||notify;
   const alerts=useFeed<Alert[]>(pollAlerts?'/api/alerts?codes='+watched+'&client='+client+'&kind='+kind+'&'+rules:null,mode,quoteInterval,revision,undefined,{pauseHidden:!(audio||notify)});
-  const rows=ranking?.data?.items??[];
   const activeView=!stockSelected&&view==='micro'?'kline':view;
   const bars=chart?.data?.items??[];
   const lastBar=bars.at(-1);
   const moodData=mood?.data;
-  const sector=rows.find(s=>s.code===board);
   const demo=mode==='demo';
   function showPanel(k:PanelKey){return !layout.hidden.includes(k)}
   const show=showPanel;
@@ -465,10 +473,10 @@ function App(){
               <span>RSI {fmt(lastBar?.rsi)}</span><span>MACD {fmt(lastBar?.macd,3)}</span><span className="chart-help">滚轮缩放 · 拖动查看</span></div>
             <div className="price-chart">{activeView==='micro'?<MicroIndicators code={selected} mode={mode} revision={revision}/>:bars.length?<Suspense fallback={<Empty text="正在加载图表"/>}><PriceChart signals={chart?.data?.signals} bars={bars} view={activeView} period={period} volumeUnit={chart?.data?.volume_unit??'手'}/></Suspense>:<Empty text={chart?.error||'正在读取价格序列'}/>}</div>
             <div className="subnav"><Tabs label="个股详情" value={detail} onChange={setDetail} items={[[ 'summary','走势摘要'],['flow','主力资金']]}/>
-              {detail==='flow'&&<Tabs label="资金序列" value={flowSpan} onChange={setFlowSpan} items={[[ 'minute','当日'],['day','日级']]}/>}
+              {detail==='flow'&&<Tabs label="资金序列" value={flowSpan} onChange={setFlowSpan} items={[[ 'minute','当日'],['day','近180日']]}/>}
               {stockSelected&&<><button className="btn" onClick={trackCurrent}>{tracked.some(r=>r.code===selected)?'查看追踪':'追踪个股'}</button>
                 <button className="btn" onClick={()=>openCapitalProfile(selected)}>资金画像</button></>}</div>
-            {detail==='flow'?<><StockFlowSummary packet={stockFlow}/><div className="mini-chart">{stockFlow?.data?.length?<Suspense fallback={<Empty text="正在加载图表"/>}><FlowChart rows={stockFlow.data} label={stockFlow.flow?.cumulative?'个股主力资金当日累计净额':'个股主力资金净额'}/></Suspense>:<Empty text={stockFlow?.error||'主力资金序列未接入'}/>}</div><Source p={stockFlow}/></>:
+            {detail==='flow'?<><StockFlowSummary packet={stockFlow}/><div className="mini-chart">{stockFlow?.data?.length?<Suspense fallback={<Empty text="正在加载图表"/>}><FlowChart rows={stockFlow.data} label={stockFlow.flow?.cumulative?'个股主力资金当日累计净额':'个股近180交易日主力资金净额与累计曲线'}/></Suspense>:<Empty text={stockFlow?.error||'主力资金序列未接入'}/>}</div><Source p={stockFlow}/></>:
               <div className="summary-line"><span>最新 K 线收盘 <b>{fmt(lastBar?.close)}</b></span><span>成交量单位 <b>{chart?.data?.volume_unit??'—'}</b></span><span>复权 <b>{{qfq:'前复权',hfq:'后复权',none:'不复权'}[chart?.data?.adjust??'']??'—'}</b></span></div>}
             <Source p={chart}/>
           </Panel>}
@@ -483,7 +491,7 @@ function App(){
                 <td className={tone(s.pct)}>{percent(s.pct)}</td><td className={tone(s.main_net)}>{money(s.main_net,true)}</td><td>{money(s.amount)}</td><td>{s.leader||'—'}</td><td>{fmt(s.heat.score,0)}</td></tr>)}</tbody></table></div>):
               <Empty text={ranking?.error|| (ranking?.data?'该周期没有对应方向的有效板块':'正在读取资金榜单')}/>}
             <Source p={ranking}/>
-            {board&&<BoardDetail sector={sector} role={role} flow={sectorFlow} select={choose} close={()=>setBoard(null)} openScreen={screenSelectedBoard}/>}
+            {board&&<BoardDetail sector={sector} role={role} flow={sectorFlow} flowSpan={boardFlowSpan} setFlowSpan={setBoardFlowSpan} select={choose} close={()=>setBoard(null)} openScreen={screenSelectedBoard}/>}
           </Panel>}
           {show('tail')&&<Panel id="tail" kicker="CLOSING WATCH" title="尾盘观察" actions={<span className="badge amber">{clock?.tail&&!demo?'采集中':'14:45—15:00'}</span>}>
             <div className="panel-pad"><div className="tail-line"><Glyph name="clock" size={21}/><div><strong>14:57—15:00 收盘集合竞价</strong><p>虚拟匹配价、匹配量、未匹配量均为未接入。</p></div><span className="badge">{demo?'演示':clock?.label??'待确认'}</span></div>
@@ -505,10 +513,16 @@ function App(){
   </div>;
 }
 
-function BoardDetail({sector,role,flow,select,close,openScreen}:{sector:Sector|undefined;role:Packet<RoleData>|null;flow:Packet<Flow[]>|null;select:(c:string)=>void;close:()=>void;openScreen:()=>void}){
-  return <div className="board-detail"><div className="board-detail-head"><div><div className="kicker">SECTOR DRILLDOWN</div><h3>{sector?.name??'板块'} · 成分与角色</h3></div><div className="button-row">{sector&&<button className="btn" onClick={openScreen}>筛选此板块</button>}<button className="icon" aria-label="关闭板块详情" onClick={close}>×</button></div></div>
-    {sector&&<><div className="metric-grid board-metrics"><Metric label="今日净额" value={money(sector.net_1,true)}/><Metric label="5 日净额" value={money(sector.net_5,true)}/><Metric label="10 日净额" value={money(sector.net_10,true)}/></div><Explain score={sector.heat} label="板块热度"/></>}
-    <div className="mini-chart">{(flow?.data?.length??0)>1?<Suspense fallback={<Empty text="正在加载图表"/>}><FlowChart rows={flow!.data!} label="板块主力净额采集快照"/></Suspense>:<Empty text="资金趋势将在累积两次快照后显示"/>}</div>
+function BoardDetail({sector,role,flow,flowSpan,setFlowSpan,select,close,openScreen}:{sector:Sector|undefined;role:Packet<RoleData>|null;flow:Packet<Flow[]>|null;flowSpan:'day'|'minute';setFlowSpan:(v:'day'|'minute')=>void;select:(c:string)=>void;close:()=>void;openScreen:()=>void}){
+  const flowRows=flow?.data??[];
+  const sumDays=(n:number)=>flowRows.slice(-n).reduce((s,r)=>s+(r.main_net??0),0);
+  const winDays=(n:number)=>{const sub=flowRows.slice(-n);return sub.filter(r=>(r.main_net??0)>0).length+'/'+sub.length};
+  return <div className="board-detail"><div className="board-detail-head"><div><div className="kicker">SECTOR DRILLDOWN</div><h3>{sector?.name??'板块'} · 成分与角色</h3></div><div className="button-row"><Tabs label="板块资金周期" value={flowSpan} onChange={v=>setFlowSpan(v as 'day'|'minute')} items={[['day','近180日'],['minute','当日快照']]}/>{sector&&<button className="btn" onClick={openScreen}>筛选此板块</button>}<button className="icon" aria-label="关闭板块详情" onClick={close}>×</button></div></div>
+    {sector&&<><div className="metric-grid board-metrics"><Metric label="今日净额" value={money(sector.net_1,true)} cls={tone(sector.net_1)}/><Metric label="5 日净额" value={money(sector.net_5,true)} cls={tone(sector.net_5)}/><Metric label="10 日净额" value={money(sector.net_10,true)} cls={tone(sector.net_10)}/>
+      {flowSpan==='day'&&flowRows.length>=20&&<><Metric label="20 日累计" value={`${money(sumDays(20),true)} (${winDays(20)})`} cls={tone(sumDays(20))}/><Metric label="60 日累计" value={money(sumDays(60),true)} cls={tone(sumDays(60))}/><Metric label={`近${Math.min(180,flowRows.length)}日累计`} value={`${money(sumDays(180),true)} (${winDays(180)})`} cls={tone(sumDays(180))}/></>}
+    </div><Explain score={sector.heat} label="板块热度"/></>}
+    <div className="mini-chart">{flowRows.length>1?<Suspense fallback={<Empty text="正在加载图表"/>}><FlowChart rows={flowRows} label={flowSpan==='day'?'板块近180交易日主力资金净额与累计曲线':'板块主力净额采集快照'}/></Suspense>:<Empty text={flowSpan==='day'?(flow?.error||'正在读取板块近180日真实资金序列'):'资金趋势将在累积两次快照后显示'}/>}</div>
+    <Source p={flow}/>
     {role?.data?<><div className="muted board-sample">成分 {role.data.total} · 抽样 {role.data.sample} · 日线有效 {role.data.price_coverage} · 资金有效 {role.data.flow_coverage}</div>
       <div className="role-grid">{Object.entries(role.data.roles).map(([label,stocks])=><div className="role" key={label}><h4>{label}</h4>
         {stocks.length?stocks.map(s=><div className="role-row" key={s.code}><button className="plain row-link" onClick={()=>select(s.code)}>{s.name}<small>{s.code.toUpperCase()}</small></button><div className="micro">涨跌 {percent(s.pct)} · 相对 {percent(s.relative)} · 近5日 {percent(s.return_5)}</div><div className="micro">成交额 {money(s.amount)} · 主力净额 {money(s.main_net,true)}</div><Explain score={s}/></div>):<Empty text="暂无符合条件的有效样本"/>}</div>)}</div>
