@@ -20,7 +20,7 @@ export function Premarket({revision,openChart}:{revision:number;openChart:(code:
   const feed=useFeed<Report>('/api/reports/'+day,'live',60_000,revision);
   const archive=useFeed<Pick<Report,'day'|'generated_at'|'status'>[]>('/api/reports','live',60_000,revision);
   const status=useFeed<Status>('/api/reports/status','live',30_000,revision);
-  const briefs=useFeed<{slot:string;title:string;record:{at:string;lines:string[]}|null}[]>(
+  const briefs=useFeed<{slot:string;title:string;record:{at:string;lines:string[];scheduled_for?:string;late?:boolean;status?:string}|null}[]>(
     '/api/reports/briefs'+(day==='latest'?'':'?day='+day),'live',60000,revision);
   const report=feed?.data;
   const schedule=status?.data;
@@ -42,7 +42,7 @@ export function Premarket({revision,openChart}:{revision:number;openChart:(code:
       <option value="latest">最新报告</option>{archive?.data?.map(r=><option value={r.day} key={r.day}>{r.day}</option>)}</select></label>
       {report&&<a className="btn report-export" href={'/api/reports/'+report.day+'.md'} download>导出 Markdown ↓</a>}
     </div></header>
-    <details className="research-foot"><summary>交易日四次简报 · 北京时间</summary>{briefs?.data?.map(b=><article key={b.slot}><h4>{b.slot} {b.title}</h4>{b.record?<><small>{timeText(b.record.at)}</small>{b.record.lines.map((line,i)=><p key={i}>{line}</p>)}</>:<p>该时点暂无归档</p>}</article>)}</details>
+    <details className="research-foot"><summary>交易日四次简报 · 北京时间</summary><p>计划时点后 5 分钟内可恢复采集；缺失行情每 30 秒重试，超时保留缺失状态。</p>{briefs?.data?.map(b=><article key={b.slot}><h4>{b.slot} {b.title}</h4>{b.record?<><small>实际采集 {timeText(b.record.at)}{b.record.late?" · 延迟采集，数据截至实际时点":""}{b.record.status==='unavailable'?" · 数据未就绪":""}</small>{b.record.lines.map((line,i)=><p key={i}>{line}</p>)}</>:<p>该时点暂无归档</p>}</article>)}</details>
     {!report?<div className="report-pending"><span className="kicker">REPORT STATUS</span><h3>{schedule?.running?'正在采集和生成盘前报告':'等待首份盘前报告'}</h3>
       <p>{schedule?.last_error??feed?.error??'每个A股交易日08:00开始采集。生成后可在这里阅读和导出。'}</p>
       <small>官方日历未确认时等待重试。08:00后恢复服务会在09:15前补生成，并显示实际时间。</small></div>:

@@ -44,7 +44,7 @@ from backend.services.daily_lhb import DailyLhb, render_svg
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
-PULSE_VERSION = "4.2.0"
+PULSE_VERSION = "4.2.1"
 Mode = Literal["live", "demo"]
 Kind = Literal["industry", "concept", "region"]
 Span = Literal["today", "5d", "10d"]
