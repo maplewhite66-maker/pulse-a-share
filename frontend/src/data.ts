@@ -7,7 +7,8 @@ export type FlowState={state:string;trade_day:string|null;expected_day:string|nu
 export type Packet<T>={data:T|null;source:string|null;source_url:string|null;fetched_at:string|null;market_time:string|null;error:string|null;is_stale:boolean;cached:boolean;mode:Mode;note?:string|null;flow?:FlowState};
 export type Quote={code:string;name:string;price:number;pct:Num;amount:Num;previous_close:Num;open:Num;volume:Num;turnover:Num;amplitude:Num;vol_ratio:Num;float_cap:Num;market_cap:Num;market_time:string|null;is_stale:boolean;quote_fetched_at?:string;book?:{bid:Num;ask:Num;bid_lots:Num;ask_lots:Num}[]};
 export type Bar={t:string;open:number;close:number;high:number;low:number;volume:number;ma5:Num;ma20:Num;macd:Num;dif:Num;dea:Num;rsi:Num};
-export type Bars={items:Bar[];adjust:string;volume_unit:string};
+export type SignalMark={t:string;kind:string;price:number};
+export type Bars={signals?:SignalMark[];items:Bar[];adjust:string;volume_unit:string};
 export type Part={label:string;score:Num;weight:number};
 export type Score={score:Num;coverage:number;parts:Part[]};
 export type Sector={code:string;name:string;rank:number;rank_delta:Num;pct:Num;main_net:number;main_pct:Num;amount:Num;leader:string|null;heat:Score;net_1:Num;net_5:Num;net_10:Num;up:Num;down:Num};
@@ -103,7 +104,7 @@ export function useStream(mode:Mode,codes:string,revision:number){
   const [state,set]=useState<StreamState>({mode,online:false});
   useEffect(()=>{
     let ws:WebSocket,retry:number|undefined,watchdog:number|undefined,ended=false,delay=1200;
-    let lastMessage=0,interval=mode==='demo'?5:8;
+    let lastMessage=0,interval=mode==='demo'?5:3;
     function deadline(seconds:number){
       clearTimeout(watchdog);
       watchdog=window.setTimeout(()=>ws.close(),seconds*1000);
@@ -147,10 +148,11 @@ export function useStream(mode:Mode,codes:string,revision:number){
     }
     set(s=>s.mode===mode?{...s,online:false}:{mode,online:false});
     connect();
+    const heartbeat=window.setInterval(()=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'ping'}))},15000);
     document.addEventListener('visibilitychange',resume);
     window.addEventListener('online',resume);
     return ()=>{
-      ended=true;clearTimeout(retry);clearTimeout(watchdog);
+      ended=true;clearInterval(heartbeat);clearTimeout(retry);clearTimeout(watchdog);
       document.removeEventListener('visibilitychange',resume);
       window.removeEventListener('online',resume);
       if(socket.current===ws)socket.current=null;

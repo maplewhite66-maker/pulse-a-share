@@ -133,4 +133,4 @@ class QuoteBatcher:
 def quote_interval(mode, clock):
     if mode == "demo":
         return 5
-    return 8 if clock["active"] else 45
+    return 3 if clock["active"] else 60

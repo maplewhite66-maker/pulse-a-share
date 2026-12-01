@@ -24,6 +24,7 @@ from backend.adapters import live
 from backend.adapters.auction import FuyaoAuction
 from backend.adapters.demo import Demo
 from backend.services.analytics import clip, indicators, market_mood, quote_signals, role_scores, sector_heat, weighted
+from backend.services import release42
 from backend.services.cache import Cache
 from backend.services.clock import ACTIVE, now, phase
 from backend.services.screener import ScreenRequest, market_breadth, screen
@@ -43,7 +44,7 @@ from backend.services.daily_lhb import DailyLhb, render_svg
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
-PULSE_VERSION = "4.0.0"
+PULSE_VERSION = "4.2.0"
 Mode = Literal["live", "demo"]
 Kind = Literal["industry", "concept", "region"]
 Span = Literal["today", "5d", "10d"]
@@ -147,6 +148,8 @@ class Market:
                 elif age < -120:
                     stale = True
             row["is_stale"] = stale
+            if stamp and ("09:15" <= stamp[11:16] <= "09:25" or "14:57" <= stamp[11:16] <= "15:00"):
+                row["auction_book"] = release42.book_summary(row.get("book"))
             if stamp and not stale and not payload["cached"] and clock["active"] and row["code"] not in live.INDICES:
                 compact = {k: v for k, v in row.items() if k != "book"}
                 history_entries.append((f'{mode}:quote:{row["code"]}', stamp, compact, 300))
@@ -169,7 +172,10 @@ class Market:
             day = clock["latest_day"]
             stale = mode == "live" and day is not None and market_time is not None and period not in ("week", "month") and market_time[:10] < day
             items = indicators([r.copy() for r in payload["data"]["items"]])
-            return {**payload, "is_stale": payload["is_stale"] or stale, "data":{**payload["data"], "items":items}}
+            marks = []
+            if period == "m1" and code not in live.INDICES:
+                marks = release42.signals([r for r in items if r["t"][:16] < clock["time"][:16]])
+            return {**payload, "is_stale": payload["is_stale"] or stale, "data":{**payload["data"], "items":items, "signals":marks}}
         return payload
 
     async def sectors(self, mode, kind, period, order):
@@ -546,9 +552,10 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
             app.state.hot_money = HotMoneySimulator(inputs)
             app.state.pulse_v4 = PulseV4Strategy(app.state.sector_live, app.state.hot_money, app.state.ground_volume)
             app.state.daily_lhb = DailyLhb(app.state.market, enabled=os.getenv("PULSE_LHB_SCHEDULER", os.getenv("PULSE_SCHEDULER", "0")) == "1")
+            app.state.release = release42.ReleaseArchive(app.state, inputs)
             background = [asyncio.create_task(worker.loop()) for worker in (
                 app.state.market.hourly, app.state.market.sessions, app.state.premarket, app.state.monitor,
-                app.state.ground_volume, app.state.sector_live, app.state.daily_lhb,
+                app.state.ground_volume, app.state.sector_live, app.state.daily_lhb, app.state.release,
                 *((app.state.market.paper,) if paper_enabled else ()))]
             try:
                 yield
@@ -579,6 +586,20 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
     @api.get("/healthz", include_in_schema=False)
     async def liveness():
         return {"status": "ok", "version": PULSE_VERSION}
+
+    @api.get("/api/health")
+    async def release_health(req: Request):
+        cache = svc(req).cache
+        return {"status":"ok", "version":PULSE_VERSION, "cache_hits":cache.hits,
+                "cache_misses":cache.misses, "last_fetch_ms":cache.last_fetch_ms}
+
+    @api.get("/api/user/sync")
+    async def read_backup(req: Request):
+        return release42.backup(req)
+
+    @api.post("/api/user/sync")
+    async def save_backup(req: Request, payload: dict):
+        return release42.backup(req, payload)
 
     @api.get("/api/config")
     async def config(req: Request):
@@ -643,6 +664,11 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
                                  "Content-Security-Policy": "default-src 'none'; sandbox",
                                  "X-Content-Type-Options": "nosniff"})
 
+    @api.get("/api/reports/briefs")
+    async def briefs(req: Request, day: date | None = None):
+        rows = req.app.state.release.briefs((day or now().date()).isoformat())
+        return svc(req).local("live", rows, "Pulse 定时简报")
+
     @api.get("/api/reports/{day}.md")
     async def dated_markdown(req: Request, day: date, revision: int | None = Query(None, ge=1, le=100)):
         return report_markdown(req.app.state.premarket.get(day.isoformat(), revision))
@@ -677,6 +703,12 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
         rows = market.hourly.history() if mode == "live" else []
         return market.local(mode, {"rounds": rows, "running": market.hourly.running if mode == "live" else None},
                             "Pulse 小时筛选")
+
+    @api.get("/api/strategy/top10")
+    async def ranked_candidates(req: Request, slot: Literal["09:25", "14:57"] = "09:25",
+                                sort: Literal["score", "win_rate", "mean_return"] = "score", mode: Mode = "live"):
+        result = req.app.state.release.latest(slot,sort) if mode == "live" else {"status":"live_only","items":[],"slot":slot}
+        return svc(req).local(mode,result,"Pulse 竞价时点档案")
 
     @api.get("/api/strategy/ground-volume-top20")
     async def ground_volume_top20(
@@ -763,6 +795,34 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
     async def kline(req:Request,code:str,mode:Mode="live",period:Period="day",
                     adjust:Literal["qfq","hfq","none"]="qfq",count:int=Query(120,ge=1,le=320)):
         return await svc(req).bars(mode,checked(code),period,adjust if adjust!="none" else "",count)
+
+    @api.get("/api/stocks/{code}/indicators")
+    async def stock_indicators(req: Request, code: str, mode: Mode = "live"):
+        code, market = checked(code), svc(req)
+        clock = await market.clock(mode)
+        quotes, bars, flow = await asyncio.gather(market.quotes(mode,(code,),clock),
+            market.bars(mode,code,"m1","",120), market.get(mode,"stock_flow",90,code,"minute"))
+        quote = next((r for r in quotes.get("data") or [] if r["code"]==code), {})
+        stamp = release42.timestamp(quote.get("market_time"))
+        extras = {}
+        if stamp and not flow.get("is_stale"):
+            for row in reversed(flow.get("data") or []):
+                if release42.present_time(row.get("t"),stamp,age=120):
+                    extras["main_net"] = row.get("main_net")
+                    break
+        if stamp and mode == "live":
+            archive, _ = await req.app.state.hot_money.snapshot(now())
+            if isinstance(archive,dict) and release42.present_time(archive.get("as_of"),stamp,age=120):
+                for row in archive.get("items") or []:
+                    if isinstance(row,dict) and row.get("code")==code and release42.present_time(row.get("observed_at"),stamp,age=120):
+                        micro = row.get("micro_indicators")
+                        if isinstance(micro,dict):
+                            extras.update({k:micro.get(k) for k in ("retail_delta_pct","dark_net","sentiment","chip_profit_pct","auction_match_ratio")})
+                        break
+        items = release42.matrix(quote, (bars.get("data") or {}).get("items",[]) if not bars.get("is_stale") else [], extras)
+        packet = market.local(mode, {"items":items, "coverage":sum(r["value"] is not None for r in items),
+            "bullish":sum(r["bullish"] is True for r in items)}, "报价、分钟线与时点资金")
+        return {**packet,"market_time":quote.get("market_time"),"is_stale":quotes["is_stale"] or quote.get("is_stale",True)}
 
     @api.get("/api/stocks/{code}/fund-flow")
     async def stock_flow(req:Request,code:str,mode:Mode="live",span:Literal["minute","day"]="minute"):
@@ -872,6 +932,9 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
                             return
                         message = json.loads(raw)
                         if not isinstance(message, dict):
+                            continue
+                        if message.get("type") == "ping":
+                            await ws.send_json({"type":"pong"})
                             continue
                         if message.get("type") == "subscribe" and isinstance(message.get("codes"), str):
                             updated = codes_from(message["codes"], QUOTE_SYMBOL_LIMIT, QUOTE_LIST_LIMIT)

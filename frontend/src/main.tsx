@@ -179,7 +179,7 @@ function App(){
   const stream=useStream(mode,codes,revision);
   const health=useFeed<Clock>(stream.online?null:'/api/system/health',mode,30_000,revision);
   const clock=stream.clock??health?.data;
-  const cadence=clock?.quote_interval_s??(mode==='demo'?5:8);
+  const cadence=clock?.quote_interval_s??(mode==='demo'?5:3);
   const quoteInterval=cadence*1000;
   const indexFeed=useFeed<Quote[]>(!stream.online?'/api/market/indices':null,mode,quoteInterval,revision,undefined,{refreshOnRevision:true});
   const quoteFeed=useFeed<Quote[]>(!stream.online?'/api/stocks/quotes?codes='+codes:null,mode,quoteInterval,revision,undefined,{refreshOnRevision:true});
@@ -306,7 +306,16 @@ function App(){
   const exportWatch=()=>csv('Pulse-watchlist.csv',[['code'],...watch.map(c=>[c])]);
   const exportAlerts=()=>csv('Pulse-alerts-'+mode+'.csv',[['模式','标的','事件','数值','阈值','单位','时间','数据源','来源链接'],...(alerts?.data??[]).map(a=>[a.mode,a.code,a.event,a.value,a.threshold,a.unit,a.market_time,a.source,a.source_url])]);
   const chooseSector=(code:string)=>setBoard(board===code?null:code);
-  const symbols=watch.map(code=>({code,q:quoteByCode.get(code)}));
+  const quoteHistory=useRef<Record<Mode,Map<string,Quote>>>({live:new Map(),demo:new Map()});
+  useEffect(()=>{
+    const history=quoteHistory.current[mode];
+    for(const code of history.keys())if(!watch.includes(code))history.delete(code);
+    for(const row of quotes?.data??[])if(watch.includes(row.code)&&!row.is_stale)history.set(row.code,row);
+  },[watch,mode,quotes]);
+  const symbols=watch.map(code=>{
+    const last=quoteHistory.current[mode].get(code);
+    return {code,q:quoteByCode.get(code)??(last?{...last,is_stale:true}:undefined)};
+  });
   const gainers=moodData?.up,losers=moodData?.down;
   const total=gainers!=null&&losers!=null?gainers+losers:0;
   const upShare=gainers!=null&&total?gainers/total:0;
@@ -351,7 +360,7 @@ function App(){
       <nav>{[['top','grid','总览'],['premarket','globe','盘前报告'],['watch','star','自选'],['sectors','layers','板块'],
         ['sector-live','layers','资金动态'],['capital-profile','target','资金画像'],['hot-money','pulse','风格回测'],['pulse-v4','filter','四维融合'],
         ['alerts','bell','预警'],['monitor','clock','全天策略'],['tracking','target','追踪'],['plan','layers','交易复盘'],['screen','filter','选股'],['ground-volume','filter','地量严选'],['hourly','clock','超短线'],['paper','pulse','模拟交易'],['ideas','pulse','开收盘'],['close-review','clock','收盘复盘'],['global','globe','全球行情'],['tomorrow','star','明日关注'],['price','pulse','走势'],['tail','clock','尾盘']].filter(([id])=>canDemo||id!=='paper').map(([id,icon,text])=><button key={id} className={id===activeNav?'active':''} aria-current={id===activeNav?'page':undefined} onClick={()=>navigate(id)}><Glyph name={icon} size={18}/><small>{text}</small></button>)}</nav>
-      <span className="rail-version">PULSE 4.0</span></aside>
+      <span className="rail-version">PULSE 4.2</span></aside>
     <main className="workspace">
       <header className="top"><div className="brand"><div className="kicker"><span className="tag-line"/> PULSE <span className="sep">/</span> MARKET TERMINAL</div><h1>A 股智能盯盘台</h1></div>
       <div className="top-actions"><QuoteClock sample={quotes?.fetched_at??indexData?.fetched_at} cadence={cadence} stale={Boolean(quotes?.is_stale)}/>
@@ -440,7 +449,7 @@ function App(){
             <div className="chart-controls"><Tabs label="K线周期" items={periods} value={period} onChange={setPeriod}/><label className="muted">复权 <select aria-label="复权" disabled={periods.slice(0,5).some(x=>x[0]===period)||indices.some(x=>x[0]===selected)} value={adjust} onChange={e=>setAdjust(e.target.value)}><option value="qfq">前复权</option><option value="hfq">后复权</option><option value="none">不复权</option></select></label></div>
             <div className="chart-meta"><span className="ma5">MA5 {fmt(lastBar?.ma5)}</span><span className="ma20">MA20 {fmt(lastBar?.ma20)}</span>
               <span>RSI {fmt(lastBar?.rsi)}</span><span>MACD {fmt(lastBar?.macd,3)}</span><span className="chart-help">滚轮缩放 · 拖动查看</span></div>
-            <div className="price-chart">{bars.length?<Suspense fallback={<Empty text="正在加载图表"/>}><PriceChart bars={bars} view={view} period={period} volumeUnit={chart?.data?.volume_unit??'手'}/></Suspense>:<Empty text={chart?.error||'正在读取价格序列'}/>}</div>
+            <div className="price-chart">{bars.length?<Suspense fallback={<Empty text="正在加载图表"/>}><PriceChart signals={chart?.data?.signals} bars={bars} view={view} period={period} volumeUnit={chart?.data?.volume_unit??'手'}/></Suspense>:<Empty text={chart?.error||'正在读取价格序列'}/>}</div>
             <div className="subnav"><Tabs label="个股详情" value={detail} onChange={setDetail} items={[[ 'summary','走势摘要'],['flow','主力资金']]}/>
               {detail==='flow'&&<Tabs label="资金序列" value={flowSpan} onChange={setFlowSpan} items={[[ 'minute','当日'],['day','日级']]}/>}
               {stockSelected&&<><button className="btn" onClick={trackCurrent}>{tracked.some(r=>r.code===selected)?'查看追踪':'追踪个股'}</button>

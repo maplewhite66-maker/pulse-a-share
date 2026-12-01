@@ -1,11 +1,11 @@
 import {useEffect, useRef, useState} from 'react';
 import {init, use, type EChartsCoreOption} from 'echarts/core';
-import {BarChart, LineChart, TreemapChart} from 'echarts/charts';
+import {BarChart, LineChart, GraphChart, TreemapChart} from 'echarts/charts';
 import {GridComponent, LegendComponent, MarkPointComponent, TooltipComponent} from 'echarts/components';
 import {CanvasRenderer} from 'echarts/renderers';
 import {fmt, money, percent, timeText, tone, useFeed, type Mode} from '../data';
 
-use([BarChart, LineChart, TreemapChart, GridComponent, LegendComponent, MarkPointComponent, TooltipComponent, CanvasRenderer]);
+use([BarChart, LineChart, GraphChart, TreemapChart, GridComponent, LegendComponent, MarkPointComponent, TooltipComponent, CanvasRenderer]);
 const red='#8e394a', green='#166d58', gray='#314656';
 const ink='#cbd6e2', axis={axisLabel:{color:ink,fontSize:10}};
 const palette=['#53dfbf','#9da9ff','#fbbf65','#8dc8ff','#cda1ff','#ff7e8d','#eeb6c0','#bbc4d1'];
@@ -84,7 +84,7 @@ export function SectorLiveFlow({mode,revision,openStock,embedded=false}:{mode:Mo
   openStock:(code:string)=>void;embedded?:boolean}){
   const [kind,setKind]=useState<'industry'|'concept'>('industry');
   const [selected,setSelected]=useState('');
-  const [view,setView]=useState<'map'|'lines'|'bars'>('map');
+  const [view,setView]=useState<'map'|'lines'|'bars'|'spheres'>('map');
   const path='/api/sectors/live-flow?kind='+kind;
   const feed=useFeed<Data>(path,mode,5000,revision);
   const memberFeed=useFeed<Data>(selected?path+'&board='+encodeURIComponent(selected):null,mode,25_000,revision);
@@ -99,7 +99,7 @@ export function SectorLiveFlow({mode,revision,openStock,embedded=false}:{mode:Mo
       <label>板块分类<select value={kind} onChange={e=>{setKind(e.target.value as typeof kind);setSelected('')}}>
         <option value="industry">行业</option><option value="concept">概念</option></select></label>
       <div className="tabs" role="group" aria-label="资金视图">
-        {([['map','成交额热力图'],['lines','分时轮动'],['bars','净额对比']] as const).map(([key,label])=><button key={key}
+        {([['map','成交额热力图'],['lines','分时轮动'],['bars','净额对比'],['spheres','资金气泡']] as const).map(([key,label])=><button key={key}
           className={view===key?'active':''} aria-pressed={view===key} onClick={()=>setView(key)}>{label}</button>)}
       </div>
       <span className="badge" role="status">{feed?.error?'接口暂不可用':stateLabel[result?.status??'waiting']??'等待可用数据'}</span>
@@ -110,6 +110,12 @@ export function SectorLiveFlow({mode,revision,openStock,embedded=false}:{mode:Mo
       {view==='lines'&&<>{series.some(s=>s.points.length>1)?<Chart option={linesChart(series)} label="板块分时资金曲线"/>:
         <p className="empty">等待至少两次已校验的分时资金记录。</p>}
         {!!marks.length&&<div className="research-foot">{marks.map((m,i)=><div key={i}>{timeText(m.t)} · {m.board} · {m.label}</div>)}</div>}</>}
+      {view==='spheres'&&<><p className="research-foot">气泡面积随主力净额绝对值变化，颜色表示涨跌。可拖动气泡，点击查看成分股。</p>
+        <Chart label="板块资金气泡" onSelect={setSelected} option={{tooltip:{...chartTip,formatter:'{b}'},series:[{
+          type:'graph',layout:'force',roam:true,force:{repulsion:210,gravity:.13},draggable:true,
+          data:boards.slice(0,20).map(r=>({name:r.name,boardCode:r.code,value:r.main_net,
+            symbolSize:18+54*Math.sqrt(Math.abs(r.main_net)/Math.max(1,...boards.map(x=>Math.abs(x.main_net)))),
+            label:{show:true,color:ink},itemStyle:{color:fill(r.pct)}}))}]}}/></>}
       {view==='bars'&&<><Chart option={barsChart(boards)} label="板块资金净额对比" onSelect={setSelected}/>
         <p className="research-foot">按板块分别比较净流入与净流出。公开净额无法追踪同一笔资金从哪个板块转入。</p></>}
       <div className="research-bar"><label>查看板块成分<select value={board?selected:''} onChange={e=>setSelected(e.target.value)}>

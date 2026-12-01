@@ -2,9 +2,9 @@ import type {Quote} from './data';
 
 export const TRACK_LIMIT=100;
 export type Sample={time:string;price:number;pct:number|null};
-export type TargetEvent={time:string;price:number;target:number;direction:'upper'|'lower'};
+export type TargetEvent={time:string;price:number;target:number;direction:'upper'|'lower'|'reduce'};
 export type Tracked={
-  code:string;name:string;note:string;upper:number|null;lower:number|null;
+  code:string;name:string;note:string;upper:number|null;lower:number|null;reduce?:number|null;
   baseline:Sample|null; samples:Sample[];events:TargetEvent[];
 };
 
@@ -22,6 +22,8 @@ export function observe(stock:Tracked,quote:Quote,canTrigger:boolean):Tracked{
   if(canTrigger&&prior){
     if(stock.upper!==null&&prior.price<stock.upper&&sample.price>=stock.upper)
       events.push({time:sample.time,price:sample.price,target:stock.upper,direction:'upper'});
+    if(stock.reduce!=null&&prior.price>stock.reduce&&sample.price<=stock.reduce)
+      events.push({time:sample.time,price:sample.price,target:stock.reduce,direction:'reduce'});
     if(stock.lower!==null&&prior.price>stock.lower&&sample.price<=stock.lower)
       events.push({time:sample.time,price:sample.price,target:stock.lower,direction:'lower'});
   }

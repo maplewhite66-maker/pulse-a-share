@@ -9,6 +9,7 @@ from starlette.responses import PlainTextResponse
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", re.ASCII)
 BODY_LIMIT = 16 * 1024
+SYNC_LIMIT = 512 * 1024
 WS_MESSAGE_LIMIT = 2048
 WS_CLIENT_LIMIT = 12
 SERVER_LIMITS = {"proxy_headers":False, "limit_concurrency":64, "timeout_keep_alive":5,
@@ -78,7 +79,7 @@ class LocalAccess:
                     message["headers"].append((b"cache-control", b"no-cache"))
             await send(message)
 
-        if scope["method"] == "POST" and path.rstrip("/") == "/api/stocks/screen":
+        if scope["method"] == "POST" and path.rstrip("/") in {"/api/stocks/screen", "/api/user/sync"}:
             body = bytearray()
             try:
                 async with asyncio.timeout(5):
@@ -87,7 +88,7 @@ class LocalAccess:
                         if message["type"] == "http.disconnect":
                             return
                         chunk = message.get("body", b"")
-                        if len(body) + len(chunk) > BODY_LIMIT:
+                        if len(body) + len(chunk) > (SYNC_LIMIT if path.rstrip("/") == "/api/user/sync" else BODY_LIMIT):
                             await PlainTextResponse("Request body too large.", status_code=413)(scope, receive, secured_send)
                             return
                         body.extend(chunk)

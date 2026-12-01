@@ -243,7 +243,7 @@ class AppTests(unittest.TestCase):
             app = create_app(database=":memory:", strategy_root="", access="cloud",
                              transport=httpx.MockTransport(lambda _: httpx.Response(404)))
             with TestClient(app, base_url="https://testserver") as client:
-                self.assertEqual(client.get("/healthz").json()["version"], "4.0.0")
+                self.assertEqual(client.get("/healthz").json()["version"], "4.2.0")
                 paths = ("/api/sectors/live-flow", "/api/stocks/sh600123/capital-profile",
                          "/api/strategy/hot-money-sim", "/api/strategy/pulse-v4")
                 for route in paths:

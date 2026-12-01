@@ -17,6 +17,8 @@ class Cache:
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_saved ON snapshots(saved DESC)")
         self.db.execute("CREATE TABLE IF NOT EXISTS history (key TEXT, at TEXT, payload TEXT, PRIMARY KEY (key, at))")
         self.db.commit()
+        self.hits = self.misses = 0
+        self.last_fetch_ms = None
         self.entries = {}
         self.errors = {}
         self.tasks = {}
@@ -34,7 +36,9 @@ class Cache:
         existing = self.lookup(key)
         failure = self.errors.get(key)
         if existing and clock() < existing[0] and not failure:
+            self.hits += 1
             return {**existing[1], "cached": True}
+        self.misses += 1
         if failure and clock() < failure[0]:
             return self.fallback(key, failure[1])
         if key not in self.tasks:
@@ -45,7 +49,9 @@ class Cache:
 
     async def refresh(self, key, ttl, factory, retry_delay=None):
         try:
+            start = asyncio.get_running_loop().time()
             raw = await factory()
+            self.last_fetch_ms = round((asyncio.get_running_loop().time() - start)*1000, 2)
             payload = {**raw, "fetched_at": raw.get("fetched_at") or now().isoformat(timespec="seconds"), "error": None,
                        "schema_version": "1.0", "is_stale": False, "cached": raw.get("cached", False),
                        "mode": key.split(":", 1)[0]}

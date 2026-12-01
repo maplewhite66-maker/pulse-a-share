@@ -137,7 +137,7 @@ class IdeaTests(unittest.TestCase):
             ("tail",{"phase":"close_auction","time":"2026-11-10T14:57:00+08:00"},False),
         ]:
             self.assertEqual(window_open(session,clock),expected)
-        self.assertEqual([quote_interval("live",{"active":v}) for v in (True,False)],[8,45])
+        self.assertEqual([quote_interval("live",{"active":v}) for v in (True,False)],[3,60])
 
     def test_open_rejects_stale_quote_and_risk_names(self):
         current="2026-11-10T09:40:00+08:00"
