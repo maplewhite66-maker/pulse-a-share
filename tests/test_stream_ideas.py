@@ -233,3 +233,7 @@ class IdeaTests(unittest.TestCase):
             p=c.post("/api/stocks/screen",json={"scope":"watch","codes":["600519"],"ranges":[{"field":"pct","minimum":1}]}).json()
             self.assertEqual(p["data"]["matched"],1)
             self.assertIn("自选快速筛选",p["note"])
+            with patch("backend.main.now", return_value=datetime(2026,11,10,14,30,tzinfo=SH)):
+                delayed = c.get("/api/stocks/quotes?codes=600519").json()
+                self.assertTrue(delayed["is_stale"])
+                self.assertTrue(delayed["data"][0]["is_stale"])

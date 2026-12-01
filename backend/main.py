@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -114,14 +115,16 @@ class Market:
         days = cal["data"]
         state, label = phase(current, days)
         pool_ready = state in ACTIVE - {"open_auction"} or state in {"lunch", "closed"}
-        previous = [d for d in days or [] if d < today or (d == today and pool_ready)]
+        previous = [d for d in days or [] if d < today]
         if days is not None and not previous:
             p = current.replace(day=1) - timedelta(days=1)
             prior = await self.get(mode, "calendar", 21600, p.year, p.month, defer=not wait)
             previous = prior["data"] or []
-        return {"phase":state, "label":label, "time":current.isoformat(), "latest_day":max(previous, default=None),
+        previous_day = max(previous, default=None)
+        latest_day = today if pool_ready and today in (days or ()) else previous_day
+        return {"phase":state, "label":label, "time":current.isoformat(), "latest_day":latest_day,
                 "active":state in ACTIVE, "tail":state in {"afternoon","close_auction"} and current.hour==14 and current.minute>=45,
-                "previous_trading_day":max((d for d in previous if d < today),default=None),
+                "previous_trading_day":previous_day,
                 "calendar_source":cal["source"], "calendar_error":cal["error"]}
 
     async def quotes(self, mode, codes, clock=None, *, refresh=False, show_saved=False):
@@ -153,7 +156,7 @@ class Market:
                 if age is None:
                     age = (t - datetime.fromisoformat(stamp)).total_seconds()
                     age_by_stamp[stamp] = age
-                if active:
+                if active or latest_day is None:
                     stale = stale or not -120 <= age <= 120
                 elif age < -120:
                     stale = True
@@ -221,10 +224,18 @@ class Market:
         return self.check_snapshot_date(packet, clock)
 
     def check_snapshot_date(self, packet, clock):
-        stamp, day = packet["market_time"], clock["latest_day"]
-        if packet["data"] is None or stamp is not None and (day is None or stamp[:10] >= day):
+        if packet["data"] is None:
             return packet
-        note = " · ".join(filter(None, (packet.get("note"), "行情日期未确认或早于最近交易日")))
+        stamp = packet["market_time"]
+        expected_day = clock["time"][:10] if clock["phase"] in {"open_auction", "pause"} else clock["latest_day"]
+        if expected_day and stamp and stamp[:10] == expected_day:
+            try:
+                age = (datetime.fromisoformat(clock["time"]) - datetime.fromisoformat(stamp)).total_seconds()
+            except (ValueError, TypeError):
+                age = None
+            if age is not None and age >= -10 and (not clock["active"] or age <= 120):
+                return packet
+        note = " · ".join(filter(None, (packet.get("note"), "行情时间未确认或已超出有效窗口")))
         return {**packet, "is_stale": True, "note": note}
 
     async def breadth(self, mode, clock):
@@ -233,14 +244,14 @@ class Market:
         packet = await self.market_universe(clock)
         if packet["data"] is None:
             return self.cache.fallback("live:breadth:", packet["error"])
-        if clock["active"] and not fresh(packet.get("market_time"),clock["time"],120):
-            packet = {**packet,"is_stale":True}
-        data = market_breadth(packet["data"])
+        current = clock["time"] if clock["active"] and not packet["is_stale"] else None
+        data = market_breadth(packet["data"], packet["market_time"], current)
         return {**packet, "data": data, "error": packet["error"] if data else "东方财富 · 涨跌幅字段为空"}
 
     async def screen(self, mode, query):
         if query.scope == "watch" and not query.codes:
             return self.local(mode, screen([], query, None), "自选池为空")
+        clock = None
         if (mode == "live" and query.scope == "watch" and query.sort_by != "main_net"
                 and all(item.field != "main_net" for item in query.ranges)):
             codes = tuple(c for c in query.codes if c not in live.INDICES)
@@ -251,14 +262,17 @@ class Market:
         elif query.scope == "board":
             packet = await self.get(mode, "members", 300, query.board, defer=mode == "live")
             if mode == "live" and packet["data"] is not None:
-                packet = self.check_snapshot_date(packet, await self.clock(mode))
+                clock = await self.clock(mode)
+                packet = self.check_snapshot_date(packet, clock)
         elif mode == "demo":
             packet = await self.get(mode, "universe", 15, tuple(sorted(query.codes)))
         else:
-            packet = await self.market_universe(await self.clock(mode))
+            clock = await self.clock(mode)
+            packet = await self.market_universe(clock)
         if packet["data"] is None:
             return packet
-        return {**packet, "data": screen(packet["data"], query, packet["market_time"])}
+        current = clock["time"] if clock and clock["active"] and not packet["is_stale"] else None
+        return {**packet, "data": screen(packet["data"], query, packet["market_time"], current)}
 
     async def ideas(self, mode, session):
         clock = await self.clock(mode, wait=False)
@@ -626,7 +640,11 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
 
     @api.get("/healthz", include_in_schema=False)
     async def liveness():
-        return {"status": "ok", "version": PULSE_VERSION}
+        release = {"status": "ok", "version": PULSE_VERSION}
+        commit = os.getenv("RAILWAY_GIT_COMMIT_SHA", "")
+        if re.fullmatch(r"[0-9a-f]{40}", commit):
+            release["commit"] = commit
+        return release
 
     @api.get("/api/health")
     async def release_health(req: Request):

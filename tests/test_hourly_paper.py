@@ -130,6 +130,33 @@ class ScheduledTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored["reviews"][0]["wins"], 1)
         self.assertEqual(restored["reviews"][0]["weekly_gap"], 4)
 
+    async def test_trailing_exit_survives_a_gap_missing_depth_and_restart(self):
+        paper = self.market.paper
+        account = paper.load()
+        row = {"code": "sh600519", "name": "样本", "wins": 29, "samples": 32, "win_rate": 29/32,
+               "entry_floor": 9.9, "entry_cap": 10.05}
+        self.assertTrue(paper.buy(account, row, "validated", (10, 2000, "2026-11-19T14:30:10+08:00"),
+                                  10, 60_000, "14:00"))
+        async def reprice(day, hm, price, lots):
+            stamp = f"{day}T{hm}:00+08:00"
+            self.market.quotes = AsyncMock(return_value={"data": [book(stamp, price, lots)]})
+            return await paper.reprice(account, datetime.fromisoformat(stamp), {})
+
+        await reprice("2026-11-19", "14:35", 10.23, 50)
+        await reprice("2026-11-19", "14:40", 10.01, 50)
+        self.assertIsNone(account["trades"][0]["exit_at"])
+        self.assertNotIn("trailing_exit_pending", account["trades"][0])
+        changed, pending = await reprice("2026-11-20", "09:35", 9.99, 1)
+        self.assertTrue(changed and pending)
+        self.assertTrue(account["trades"][0]["trailing_exit_pending"])
+        self.assertTrue(paper.save(account))
+        account = PaperAccount(self.market).load()
+        changed, pending = await reprice("2026-11-20", "09:36", 10.22, 50)
+        self.assertTrue(changed)
+        self.assertFalse(pending)
+        self.assertIn("移动止盈保护", account["trades"][0]["exit_reason"])
+        self.assertEqual(account["trades"][0]["exit_at"], "2026-11-20T09:36:00+08:00")
+
     async def test_drawdown_changes_next_session_and_no_forced_trade(self):
         a = self.market.paper
         account = a.load()

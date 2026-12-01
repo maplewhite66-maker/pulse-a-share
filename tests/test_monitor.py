@@ -84,6 +84,10 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         rows=[{**q,"is_stale":False,"pct":-1,"price":9} for q in rows]
         self.assertEqual(stance(rows)["label"],"防守观察")
 
+    def test_missing_index_open_does_not_interrupt_monitor(self):
+        rows = [{"pct": 1, "open": None, "price": 10} for _ in range(4)]
+        self.assertEqual(stance(rows)["label"], "分化观察")
+
     async def test_browser_alert_endpoint_does_not_treat_auction_as_intraday_trading(self):
         market=Market(Cache(":memory:"),object())
         stamp="2026-11-11T09:20:00+08:00"

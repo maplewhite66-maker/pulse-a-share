@@ -170,60 +170,46 @@ class Cache:
         return {at: json.loads(data) for at, data in rows}
 
     def history_many(self, keys, limit=3):
-        keys = tuple(dict.fromkeys(keys))
-        if not keys:
-            return {}
-        marks = ",".join("?" for _ in keys)
-        rows = self.db.execute(
-            f"SELECT key, at, payload FROM ("
-            f"SELECT key, at, payload, ROW_NUMBER() OVER (PARTITION BY key ORDER BY at DESC) AS rn "
-            f"FROM history WHERE key IN ({marks})"
-            f") WHERE rn <= ? ORDER BY key, at DESC",
-            (*keys, limit),
-        ).fetchall()
-        out: dict[str, list[tuple[str, object]]] = {}
-        for key, at, data in rows:
-            out.setdefault(key, []).append((at, json.loads(data)))
-        return out
+        return self._recent_history(keys, limit)
 
     def history_window(self, keys, start_at, end_at, limit=60):
+        return self._recent_history(keys, limit, (start_at, end_at))
+
+    def _recent_history(self, keys, limit, bounds=()):
         keys = tuple(dict.fromkeys(keys))
-        if not keys:
+        if not keys or limit <= 0:
             return {}
-        marks = ",".join("?" for _ in keys)
+        values = ",".join("(?)" for _ in keys)
+        time_filter = "AND at BETWEEN ? AND ?" if bounds else ""
+        # CROSS JOIN keeps the requested keys outermost; each indexed probe stops at LIMIT.
         rows = self.db.execute(
-            f"SELECT key, at, payload FROM ("
-            f"SELECT key, at, payload, ROW_NUMBER() OVER (PARTITION BY key ORDER BY at DESC) AS rn "
-            f"FROM history WHERE key IN ({marks}) AND at >= ? AND at <= ?"
-            f") WHERE rn <= ? ORDER BY key, at DESC",
-            (*keys, start_at, end_at, limit),
-        ).fetchall()
-        out: dict[str, list[tuple[str, object]]] = {}
-        for key, at, data in rows:
-            out.setdefault(key, []).append((at, json.loads(data)))
-        return out
+            f"WITH wanted(key) AS (VALUES {values}) "
+            "SELECT wanted.key, h.at, h.payload FROM wanted CROSS JOIN history AS h "
+            "WHERE h.rowid IN (SELECT rowid FROM history WHERE key = wanted.key "
+            f"{time_filter} ORDER BY at DESC LIMIT ?) ORDER BY wanted.key, h.at DESC",
+            (*keys, *bounds, limit),
+        )
+        result = {}
+        for key, at, payload in rows:
+            result.setdefault(key, []).append((at, json.loads(payload)))
+        return result
 
     def history_bounds(self, keys, start_at, end_at):
-        """Return earliest and latest history entry per key within [start_at, end_at] in one query."""
+        """Seek the first and last distinct sample in the inclusive interval."""
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        marks = ",".join("?" for _ in keys)
+        values = ",".join("(?)" for _ in keys)
+        probe = "SELECT rowid FROM history WHERE key = wanted.key AND at BETWEEN ? AND ? ORDER BY at"
         rows = self.db.execute(
-            f"SELECT key, at, payload, rn_asc, rn_desc FROM ("
-            f"SELECT key, at, payload, "
-            f"ROW_NUMBER() OVER (PARTITION BY key ORDER BY at ASC) AS rn_asc, "
-            f"ROW_NUMBER() OVER (PARTITION BY key ORDER BY at DESC) AS rn_desc "
-            f"FROM history WHERE key IN ({marks}) AND at >= ? AND at <= ?"
-            f") WHERE rn_asc = 1 OR rn_desc = 1 ORDER BY key, at ASC",
-            (*keys, start_at, end_at),
-        ).fetchall()
-        grouped: dict[str, list[tuple[str, object]]] = {}
-        for key, at, data, rn_asc, rn_desc in rows:
-            if rn_asc == 1 and rn_desc == 1:
-                continue
-            grouped.setdefault(key, []).append((at, json.loads(data)))
-        return {k: (v[0], v[-1]) for k, v in grouped.items() if len(v) >= 2}
+            f"WITH wanted(key) AS (VALUES {values}) "
+            "SELECT wanted.key, first.at, first.payload, last.at, last.payload "
+            "FROM wanted CROSS JOIN history AS first CROSS JOIN history AS last "
+            f"WHERE first.rowid = ({probe} ASC LIMIT 1) AND last.rowid = ({probe} DESC LIMIT 1) "
+            "AND first.at < last.at",
+            (*keys, start_at, end_at, start_at, end_at),
+        )
+        return {key: ((first, json.loads(a)), (last, json.loads(b))) for key, first, a, last, b in rows}
 
     async def close(self):
         tasks = list(self.tasks.values())

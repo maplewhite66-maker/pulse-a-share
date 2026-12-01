@@ -264,9 +264,12 @@ class PaperAccount:
                 continue
             move = q["price"] / trade["entry_price"] - 1
             best = trade.get("best_move", move)
-            trailing_hit = best >= TRAIL_ARM and (best - move) >= TRAIL_GIVEBACK and move >= .005
+            trailing_hit = best >= TRAIL_ARM and (best - move) >= TRAIL_GIVEBACK
+            if trailing_hit and not trade.get("trailing_exit_pending"):
+                trade["trailing_exit_pending"] = True
+                changed = True
             reason = ("盘中止损观察线触发。" if move <= STOP else "盘中止盈观察线触发。"
-                      if move >= TAKE else "移动止盈保护触发，锁定日内利润。" if trailing_hit
+                      if move >= TAKE else "移动止盈保护触发，按可成交买一退出。" if trade.get("trailing_exit_pending")
                       else "持仓到达次日 10:00 退出时点。" if at[11:16] >= EXIT_AT else None)
             if reason:
                 fill = executable(q, "bid", current_stamp, after=after)
@@ -390,6 +393,7 @@ class PaperAccount:
         gross = bid / trade["entry_bar"] - 1
         finding = ("价差覆盖模拟费用和滑点。" if net > 0 else "原始价差为正，但不足以覆盖模拟费用和滑点。"
                    if gross > 0 else "原始退出价未高于入场价。")
+        trade.pop("trailing_exit_pending", None)
         trade.update(exit_at=stamp, exit_price=price, exit_bar=bid, exit_fee=fee, net=net,
                      gross_rate=gross, finding=finding, net_rate=net/trade["cost"], exit_reason=reason,
                      exit_execution="level1")
