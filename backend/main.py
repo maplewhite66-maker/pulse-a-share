@@ -591,7 +591,7 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
             Path(path).resolve().parent.mkdir(parents=True, exist_ok=True)
         store = Cache(path)
         async with httpx.AsyncClient(timeout=httpx.Timeout(7, connect=4), transport=transport,
-                                    headers={"User-Agent":"Mozilla/5.0 Chrome/125 Safari/537.36"}) as client:
+                                    headers={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}) as client:
             app.state.market = Market(store,live.Live(client,float(os.getenv("PULSE_EM_INTERVAL","1.4"))))
             app.state.global_market = GlobalMarket(store, client)
             app.state.premarket = Premarket(app.state.market, app.state.global_market)
@@ -681,19 +681,26 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
         return svc(req).local("live", req.app.state.premarket.status(), "Pulse 盘前报告")
 
     @api.get("/api/reports")
-    async def reports(req: Request):
-        return svc(req).local("live", req.app.state.premarket.list(), "Pulse 盘前档案")
+    async def reports(req: Request, limit: int = Query(60, ge=1, le=120)):
+        return svc(req).local("live", req.app.state.premarket.list(limit), "Pulse 盘前档案")
 
-    def report_markdown(report):
+    def report_markdown(req: Request, report):
         if report is None:
             raise HTTPException(404, "盘前报告尚未生成")
-        return Response(report["markdown"], media_type="text/markdown; charset=utf-8",
-                        headers={"Content-Disposition": 'attachment; filename="Pulse-Premarket-'+report["day"]+'.md"',
-                                 "ETag": '"'+report["sha256"]+'"'})
+        etag = '"' + report["sha256"] + '"'
+        rev_suffix = f"-v{report['revision']}" if report.get("revision", 1) > 1 else ""
+        headers = {
+            "Content-Disposition": f'attachment; filename="Pulse-Premarket-{report["day"]}{rev_suffix}.md"',
+            "ETag": etag,
+        }
+        inm = req.headers.get("if-none-match", "")
+        if etag in [part.strip() for part in inm.split(",")]:
+            return Response(status_code=304, headers=headers)
+        return Response(report["markdown"], media_type="text/markdown; charset=utf-8", headers=headers)
 
     @api.get("/api/reports/latest.md")
     async def latest_markdown(req: Request):
-        return report_markdown(req.app.state.premarket.get())
+        return report_markdown(req, req.app.state.premarket.get())
 
     @api.get("/api/reports/latest")
     async def latest_report(req: Request):
@@ -730,7 +737,7 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
 
     @api.get("/api/reports/{day}.md")
     async def dated_markdown(req: Request, day: date, revision: int | None = Query(None, ge=1, le=100)):
-        return report_markdown(req.app.state.premarket.get(day.isoformat(), revision))
+        return report_markdown(req, req.app.state.premarket.get(day.isoformat(), revision))
 
     @api.get("/api/reports/{day}")
     async def dated_report(req: Request, day: date, revision: int | None = Query(None, ge=1, le=100)):

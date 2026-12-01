@@ -104,6 +104,8 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(result.text,md)
         self.assertIn("attachment",result.headers["content-disposition"])
         self.assertIn(report["sha256"],result.headers["etag"])
+        not_modified = self.client.get("/api/reports/2026-11-11.md", headers={"If-None-Match": result.headers["etag"]})
+        self.assertEqual(not_modified.status_code, 304)
 
 
 class ReportTests(unittest.IsolatedAsyncioTestCase):
@@ -254,6 +256,93 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         rows = [{"symbol":"NQ=F","group":"index","name":"纳指期货","status":"stale","pct":8}]
         self.assertTrue(all(r["direction"]=="待确认" for r in impacts(rows)))
         self.assertEqual(context(rows)["stance"],"待确认")
+
+    async def test_auto_supplement_creates_revision_only_on_coverage_improvement_and_blocks_stale_news(self):
+        from backend.adapters.live import Unavailable
+        market, engine = self.prepare()
+        try:
+            # Expired cache entry + upstream ReadTimeout -> fallback is stale, and stale items must NOT leak into report["news"]["data"].
+            market.cache.entries["live:report:news:2026-11-11"] = (
+                0,
+                packet({"items": [{"id": "old", "title": "旧快讯", "time": "2026-11-09T20:00:00+08:00", "url": "https://wallstreetcn.com/livenews/1"}], "complete_window": True}),
+            )
+            engine.headlines = AsyncMock(side_effect=Unavailable("api-one-wscn.awtmt.com · ReadTimeout"))
+            r1 = await engine.tick(datetime(2026, 11, 11, 8, 0, 10, tzinfo=SH))
+            self.assertEqual(r1["revision"], 1)
+            self.assertEqual(r1["status"], "partial")
+            self.assertEqual(r1["news"]["status"], "stale")
+            self.assertIsNone(r1["news"]["data"])
+            # Within 180s cooldown, tick does not retry.
+            self.assertIsNone(await engine.tick(datetime(2026, 11, 11, 8, 1, 30, tzinfo=SH)))
+            # After 180s cooldown with NO coverage improvement, revision remains 1.
+            same = await engine.tick(datetime(2026, 11, 11, 8, 4, 0, tzinfo=SH))
+            self.assertEqual(same["revision"], 1)
+            self.assertEqual(engine.list()[0]["revision"], 1)
+            # Upstream recovers -> auto-supplement appends revision 2 while preserving revision 1.
+            market.cache.errors.clear()
+            engine.global_market.snapshot = AsyncMock(return_value={"coverage": 15, "total": 15, "rows": [], "stance": "外盘偏强"})
+            engine.headlines = AsyncMock(return_value=packet({"items": [], "complete_window": True}, stale=False))
+            r2 = await engine.tick(datetime(2026, 11, 11, 8, 8, 0, tzinfo=SH))
+            self.assertEqual(r2["revision"], 2)
+            self.assertEqual(r2["status"], "complete")
+            self.assertEqual(engine.get("2026-11-11", 1)["revision"], 1)
+            self.assertEqual(engine.get("2026-11-11", 1)["status"], "partial")
+            self.assertEqual(engine.list()[0]["revision"], 2)
+        finally:
+            await market.close()
+
+    async def test_headlines_partial_page_timeout_retains_verified_first_page(self):
+        from backend.adapters.live import Live
+        calls = 0
+
+        def upstream(req):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(200, json={
+                    "code": 20000,
+                    "data": {
+                        "next_cursor": "page2",
+                        "items": [{
+                            "id": 888,
+                            "display_time": int(datetime(2026, 11, 11, 7, 30, tzinfo=SH).timestamp()),
+                            "title": "央行与半导体算力动态",
+                            "uri": "https://wallstreetcn.com/livenews/888",
+                        }],
+                    },
+                })
+            return httpx.Response(504)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+            market = Market(Cache(":memory:"), Live(http))
+            engine = Premarket(market, object())
+            try:
+                res = await engine.headlines(datetime(2026, 11, 11, 8, 0, tzinfo=SH))
+                self.assertEqual(len(res["data"]["items"]), 1)
+                self.assertEqual(res["data"]["items"][0]["id"], "888")
+                self.assertFalse(res["data"]["complete_window"])
+            finally:
+                await market.close()
+
+    def test_sina_fx_cnh_and_single_bar_yahoo_chart_pct(self):
+        from backend.services.global_market import parse_chart
+        raw_fx = 'var hq_str_fx_susdcnh="08:00:05,6.667100,6.667700,6.652300,182,6.652200,6.668200,6.650000,6.667100,离岸人民币,0.22,0.0148,0.0027,,6.9957,6.6427,,2026-11-11";'
+        rows = parse_sina(raw_fx, datetime(2026, 11, 11, 8, 5, tzinfo=SH))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["symbol"], "CNH=X")
+        self.assertAlmostEqual(rows[0]["pct"], (6.6671 / 6.6523 - 1) * 100, places=2)
+
+        stamp = int(datetime(2026, 11, 11, 8, 0, tzinfo=SH).timestamp())
+        single_bar_payload = {
+            "chart": {"result": [{
+                "meta": {"symbol": "CNH=X", "regularMarketPrice": 6.6671, "regularMarketTime": stamp,
+                         "previousClose": None, "chartPreviousClose": 6.6515, "exchangeTimezoneName": "Europe/London"},
+                "timestamp": [stamp],
+                "indicators": {"quote": [{"close": [6.6671]}]},
+            }]}
+        }
+        parsed = parse_chart(single_bar_payload, "CNH=X", datetime(2026, 11, 11, 8, 5, tzinfo=SH))
+        self.assertAlmostEqual(parsed["pct"], (6.6671 / 6.6515 - 1) * 100, places=2)
 
 if __name__ == "__main__":
     unittest.main()

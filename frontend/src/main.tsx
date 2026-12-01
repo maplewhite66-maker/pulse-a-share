@@ -400,7 +400,8 @@ function App(){
           watch={watch} tracked={tracked} openChart={openChart} addWatch={addWatch} addTrack={addTrack}/>}
         {research==='monitor'&&<LiveStrategy revision={revision} openChart={openChart}
           openFlow={code=>{setMode('live');openChart(code);setFlowSpan('minute');setDetail('flow')}} onIdeas={()=>navigate('ideas')}/>}
-        {research==='premarket'&&<Premarket revision={revision} openChart={openChart}/>}
+        {research==='premarket'&&<Premarket revision={revision} watch={watch} tracked={tracked} openChart={openChart}
+          addWatch={addWatch} addTrack={addTrack} onGlobal={()=>navigate('global')}/>}
         {research==='global'&&<GlobalMarket mode={mode} revision={revision} onLive={()=>{setMode('live');setBoard(null);setScreenBoard(null);setTrackFocus(null)}} onIdeas={()=>navigate('ideas')}/>}
         {research==='tomorrow'&&<NextSessionWatch today={clock?.time.slice(0,10)} watch={watch} addWatch={addWatch}
           openChart={code=>{setMode('live');setBoard(null);setScreenBoard(null);setTrackFocus(null);openChart(code)}}/>}

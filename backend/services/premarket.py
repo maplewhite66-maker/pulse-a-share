@@ -22,7 +22,11 @@ SAMPLE = {
     "sh600519": "白酒", "sz000001": "银行", "sh601899": "有色", "sh600028": "油气",
     "sz300308": "通信", "sh600309": "化工", "sh600150": "船舶", "sh600276": "医药",
 }
-WORLD = re.compile("美国|美股|美联储|纳斯达克|标普|道琼斯|欧洲|欧盟|英国|日本|韩国|国际|全球|美元|原油|黄金|关税|地缘|中东|俄|乌克兰|芯片|英伟达|铜")
+WORLD = re.compile(
+    "美国|美股|美联储|纳斯达克|标普|道琼斯|欧洲|欧盟|英国|日本|韩国|国际|全球|美元|原油|黄金|"
+    "关税|地缘|中东|俄|乌克兰|芯片|英伟达|铜|央行|降息|加息|非农|通胀|CPI|汇率|人民币|国债|半导体|算力|AI|新能源|OPEC"
+)
+HTML_TAG_RE = re.compile("<[^>]+>")
 THEMES = (
     ("半导体", "^SOX", 1.0, "半导体、算力", "核对国内半导体量能与开盘广度"),
     ("科技成长", "NQ=F", .5, "通信、电子", "核对创业板与通信电子板块能否同向放量"),
@@ -92,7 +96,16 @@ def candidate(code, sector, quote, bars, prior_day, target):
     ret5 = (close/closes[-6]-1)*100
     if not 0 <= ret5 <= 15:
         return None
-    score = round(50 + min(20, ret5*2) + min(20, quote["amount"]/1e9) + min(10, (close/ma20-1)*100), 1)
+    bias20 = (close / ma20 - 1) * 100
+    sweet_ret5 = 20 - max(0.0, abs(ret5 - 5.5) - 3.5) * 1.8 if ret5 >= 1.0 else ret5 * 14
+    sweet_bias = 12 - max(0.0, abs(bias20 - 4.5) - 3.5) * 1.2
+    liquidity = min(18.0, quote["amount"] / 1e9 * 9.0)
+    last_bar = items[-1]
+    span = (last_bar.get("high") or close) - (last_bar.get("low") or close)
+    bar_pos = ((close - last_bar["low"]) / span * 6.0) if span > 0 and "low" in last_bar else 4.0
+    vols = [r.get("volume") for r in items[-5:]]
+    vol_bonus = 4.0 if all(v and v > 0 for v in vols) and vols[-1] >= sum(vols) / 5 * 0.9 else 2.0
+    score = round(min(100.0, max(50.0, 40.0 + max(0.0, sweet_ret5) + max(0.0, sweet_bias) + liquidity + bar_pos + vol_bonus)), 1)
     return {"code": code, "name": quote["name"], "sector": sector, "score": score,
             "price": quote["price"], "pct": quote.get("pct"), "amount": quote["amount"],
             "as_of": quote["market_time"], "ma5": round(ma5, 3), "ma20": round(ma20, 3), "return5": round(ret5, 2),
@@ -114,37 +127,68 @@ class Premarket:
         self.last_error = None
         self.last_attempt = None
         self.enabled = os.getenv("PULSE_SCHEDULER", "0") == "1"
+        self._stamp = None
+        self._list_cache: list[dict] = []
+        self._report_cache: dict[tuple[str | None, int | None], dict] = {}
+
+    def _sync_memory_cache(self):
+        r_meta = self.db.execute("SELECT COUNT(*), MAX(day), MAX(generated) FROM premarket_reports").fetchone()
+        v_meta = self.db.execute("SELECT COUNT(*), MAX(day), MAX(revision), MAX(generated) FROM premarket_revisions").fetchone()
+        stamp = (r_meta, v_meta)
+        if stamp != self._stamp:
+            self._stamp = stamp
+            self._list_cache = []
+            self._report_cache.clear()
 
     def list(self, limit=60):
-        rows = self.db.execute(
-            "SELECT COALESCE((SELECT rv.payload FROM premarket_revisions rv "
-            "WHERE rv.day = r.day ORDER BY rv.revision DESC LIMIT 1), r.payload) "
-            "FROM premarket_reports r ORDER BY r.day DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        fields = ("day", "generated_at", "status", "late", "coverage", "title")
-        result = []
-        for (raw,) in rows:
-            item = json.loads(raw)
-            result.append({k: item.get(k) for k in fields})
-        return result
+        self._sync_memory_cache()
+        if not self._list_cache or len(self._list_cache) < min(limit, self._stamp[0][0] or 0):
+            fetch_limit = max(limit, 60)
+            rows = self.db.execute(
+                "SELECT COALESCE((SELECT rv.payload FROM premarket_revisions rv "
+                "WHERE rv.day = r.day ORDER BY rv.revision DESC LIMIT 1), r.payload) "
+                "FROM premarket_reports r ORDER BY r.day DESC LIMIT ?",
+                (fetch_limit,),
+            ).fetchall()
+            fields = ("day", "generated_at", "status", "late", "coverage", "title", "revision")
+            parsed = []
+            for (raw,) in rows:
+                item = json.loads(raw)
+                summary = {k: item.get(k) for k in fields}
+                if summary["revision"] is None:
+                    summary["revision"] = 1
+                parsed.append(summary)
+            self._list_cache = parsed
+        return self._list_cache[:limit]
 
     def get(self, day=None, revision=None):
-        if day is None:
+        self._sync_memory_cache()
+        cache_key = (day, revision)
+        if cache_key in self._report_cache:
+            return self._report_cache[cache_key]
+        target_day = day
+        if target_day is None:
             last = self.db.execute("SELECT day FROM premarket_reports ORDER BY day DESC LIMIT 1").fetchone()
             if not last:
                 return None
-            day = last[0]
+            target_day = last[0]
+        report = None
         if revision != 1:
             row = self.db.execute("SELECT payload FROM premarket_revisions WHERE day=?" +
                 (" AND revision=?" if revision else " ORDER BY revision DESC LIMIT 1"),
-                (day,revision) if revision else (day,)).fetchone()
+                (target_day, revision) if revision else (target_day,)).fetchone()
             if row:
-                return json.loads(row[0])
-            if revision:
+                report = json.loads(row[0])
+            elif revision:
                 return None
-        row = self.db.execute("SELECT payload FROM premarket_reports WHERE day=?", (day,)).fetchone()
-        return json.loads(row[0]) if row else None
+        if report is None:
+            row = self.db.execute("SELECT payload FROM premarket_reports WHERE day=?", (target_day,)).fetchone()
+            report = json.loads(row[0]) if row else None
+        if report is not None:
+            if len(self._report_cache) >= 24:
+                self._report_cache.pop(next(iter(self._report_cache)), None)
+            self._report_cache[cache_key] = report
+        return report
 
     def status(self):
         return {"enabled": self.enabled, "timezone": "Asia/Shanghai", "schedule": "A股交易日 08:00",
@@ -185,26 +229,36 @@ class Premarket:
                 self.db.execute("INSERT INTO premarket_revisions VALUES (?,?,?,?)", (day, report["revision"], report["generated_at"], json.dumps(report,ensure_ascii=False,allow_nan=False)))
             else:
                 self.db.execute("INSERT INTO premarket_reports VALUES (?,?,?)", (day,report["generated_at"],json.dumps(report,ensure_ascii=False,allow_nan=False)))
+        self._stamp = None
 
     async def headlines(self, current):
         provider = self.market.providers["live"]
         rows = {}
         cursor = None
         start = datetime.combine(current.date() - timedelta(days=1), time(15), SH)
-        # At most 4 serialized pages; make coverage limits visible instead of implying exhaustive news.
-        for _ in range(4):
+        oldest = current
+        # At most 4 serialized pages; retain verified earlier pages if a later page times out.
+        for page in range(4):
             params = {"channel": "global-channel", "limit": 100}
             if cursor:
                 params["cursor"] = cursor
-            data = (await provider.get(NEWS, params)).json()
+            try:
+                async with asyncio.timeout(5):
+                    data = (await provider.get(NEWS, params)).json()
+            except (TimeoutError, Unavailable, ValueError) as exc:
+                if page == 0:
+                    raise Unavailable(str(exc) if isinstance(exc, Unavailable) else "华尔街见闻 · 请求超时") from exc
+                break
             if data.get("code") != 20000 or not isinstance(data.get("data", {}).get("items"), list):
-                raise Unavailable("华尔街见闻 · 全球快讯格式异常")
-            node, oldest = data["data"], current
+                if page == 0:
+                    raise Unavailable("华尔街见闻 · 全球快讯格式异常")
+                break
+            node = data["data"]
             for item in node["items"]:
                 stamp = datetime.fromtimestamp(item["display_time"], SH)
                 oldest = min(oldest, stamp)
                 text = item.get("title") or item.get("content_text") or ""
-                text = unescape(re.sub("<[^>]+>", "", text)).strip()
+                text = unescape(HTML_TAG_RE.sub("", text)).strip()
                 if start <= stamp <= current and WORLD.search(text):
                     key = str(item["id"])
                     raw_url = item.get("uri") or ""
@@ -223,7 +277,7 @@ class Premarket:
                         "华尔街见闻 §5.4", NEWS, selected[0]["time"] if selected else None,
                         "最近最多400条全球快讯中的国际及行业线索，非完整新闻检索")
 
-    async def generate(self, current=None, *, supplement=False):
+    async def generate(self, current=None, *, supplement=False, min_improvement=0):
         current = (current or now()).astimezone(SH)
         day = current.date().isoformat()
         async with self.lock:
@@ -250,15 +304,14 @@ class Premarket:
                 prior_day = max(previous)
                 global_data, headlines, quotes, sectors = await asyncio.gather(
                     self.global_market.snapshot(current, wait=True),
-                    self.cache.get("live:report:news", 240, lambda: self.headlines(current)),
+                    self.cache.get(f"live:report:news:{day}", 240, lambda: self.headlines(current), retry_delay=45),
                     self.market.quotes("live", tuple(SAMPLE)),
                     self.market.sectors("live", "industry", "today", "inflow"))
                 quote_map = {r["code"]: r for r in quotes["data"] or []}
                 picks, reviewed = [], []
-                # Three at a time for Tencent only. Eastmoney remains serialized by its adapter lock.
                 codes = list(SAMPLE)
-                for offset in range(0, len(codes), 3):
-                    group = codes[offset:offset+3]
+                for offset in range(0, len(codes), 6):
+                    group = codes[offset:offset+6]
                     packets = await asyncio.gather(*(self.market.get("live", "kline", 900, c, "day", "qfq", 40) for c in group))
                     for code, bars in zip(group, packets):
                         pick = candidate(code, SAMPLE[code], quote_map.get(code), bars, prior_day, day)
@@ -270,6 +323,9 @@ class Premarket:
                 verified_quotes = sum((r.get("market_time") or "")[:10] == prior_day and not r.get("is_stale") for r in quotes["data"] or [])
                 available = global_data["coverage"] + (news_status == "available") + (packet_status(sectors) == "available") + bool(verified_quotes)
                 total = global_data["total"] + 3
+                if existing and min_improvement > 0 and available < existing["coverage"]["available"] + min_improvement:
+                    self.last_error = None
+                    return existing
                 sector_items = (sectors.get("data") or {}).get("items", [])[:20]
                 result = {"day": day, "title": f"Pulse · {day} A股盘前报告", "generated_at": now().isoformat(timespec="seconds"),
                     "scheduled_for": day+"T08:00:00+08:00", "late": current.time() >= time(8, 5),
@@ -279,7 +335,8 @@ class Premarket:
                     "coverage": {"available": available, "total": total, "quote_count": verified_quotes, "sample_size": len(SAMPLE)},
                     "prior_day": prior_day, "calendar_source": calendar["source_url"], "global": global_data,
                     "news": {"status": news_status, "source": headlines.get("source"), "source_url": headlines.get("source_url"),
-                             "error": headlines.get("error"), "data": headlines.get("data"), "fetched_at": headlines.get("fetched_at")},
+                             "error": headlines.get("error"), "data": headlines.get("data") if news_status == "available" else None,
+                             "fetched_at": headlines.get("fetched_at")},
                     "sectors": {"status": packet_status(sectors), "items": sector_items, "source_url": sectors.get("source_url"),
                                 "fetched_at": sectors.get("fetched_at"),
                                 "market_time": sectors.get("market_time"), "error": sectors.get("error"), "note": sectors.get("note")},
@@ -298,6 +355,7 @@ class Premarket:
                     else:
                         self.db.execute("INSERT OR IGNORE INTO premarket_reports VALUES (?,?,?)",
                                         (day, result["generated_at"], json.dumps(result, ensure_ascii=False, allow_nan=False)))
+                self._stamp = None
                 self.last_error = None
                 return self.get(day)
             except Exception as exc:
@@ -310,8 +368,20 @@ class Premarket:
     async def tick(self, current=None):
         current = (current or now()).astimezone(SH)
         # Do not invent an 08:00 report by using intraday/after-close data after 09:15.
-        if current.weekday() < 5 and time(8) <= current.time() < time(9, 15) and not self.get(current.date().isoformat()):
+        if not (current.weekday() < 5 and time(8) <= current.time() < time(9, 15)):
+            return None
+        day = current.date().isoformat()
+        existing = self.get(day)
+        if not existing:
             return await self.generate(current)
+        if existing.get("status") != "complete" and existing.get("revision", 1) < 3:
+            ref = self.last_attempt or existing.get("generated_at")
+            try:
+                elapsed = (current - datetime.fromisoformat(ref)).total_seconds() if ref else 999
+            except ValueError:
+                elapsed = 999
+            if elapsed >= 180:
+                return await self.generate(current, supplement=True, min_improvement=1)
         return None
 
     async def loop(self):

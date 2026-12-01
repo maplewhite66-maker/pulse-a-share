@@ -15,6 +15,7 @@ HOME = "https://finance.yahoo.com/markets/"
 HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
 SINA_HQ = "https://hq.sinajs.cn/list="
 SINA_CASH = {"gb_inx":"^GSPC", "gb_ixic":"^IXIC", "gb_dji":"^DJI"}
+SINA_FX = {"fx_susdcnh":"CNH=X"}
 # Sina describes these continuous commodity quotes as CFDs. Keep them separate
 # from exchange futures; never silently substitute a CFD for an actual contract.
 SINA_CFD = {"hf_CL":("WTI原油 CFD", "USD/桶"), "hf_OIL":("布伦特原油 CFD", "USD/桶"),
@@ -60,7 +61,11 @@ def parse_chart(payload, symbol, current):
         if at and value is not None and value > 0:
             series[at.astimezone(zone).date()] = value
     days = sorted(day for day in series if day < local_day)
-    reference = series[days[-1]] if days else None
+    reference = series[days[-1]] if days else number(meta.get("previousClose"))
+    if reference is None and len(series) <= 1:
+        reference = number(meta.get("chartPreviousClose"))
+    if reference is not None and reference <= 0:
+        reference = None
     regular_end = timestamp(meta.get("currentTradingPeriod", {}).get("regular", {}).get("end"))
     cash = group == "us" or symbol == "^TNX"
     completed = days.copy()
@@ -83,9 +88,12 @@ def parse_chart(payload, symbol, current):
             "change_basis":"上一日线收价"}
 
 
+SINA_LINE_RE = re.compile(r'var hq_str_([^=]+)="([^"]*)"')
+
+
 def parse_sina(raw, current):
     rows = []
-    for code, text in re.findall(r'var hq_str_([^=]+)="([^"]*)"', raw):
+    for code, text in SINA_LINE_RE.findall(raw):
         f = text.split(",")
         try:
             if code in SINA_CASH and len(f) >= 27:
@@ -105,6 +113,19 @@ def parse_sina(raw, current):
                     "close_date":local.date().isoformat() if completed else None,
                     "close":price if completed else None,"close_pct":round(pct,3) if completed else None,
                     "url":SINA_HQ+code,"provider":"新浪财经", "instrument_type":"cash_index",
+                    "change_basis":"源端前收价", "delay_minutes":None})
+            elif code in SINA_FX and len(f) >= 18:
+                key = SINA_FX[code]
+                name, group, unit = INSTRUMENTS[key]
+                price = number(f[8]) if number(f[8]) is not None else number(f[1])
+                reference = number(f[3])
+                stamp = datetime.strptime(f[17] + " " + f[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=SH)
+                if price is None or reference is None or min(price, reference) <= 0:
+                    continue
+                rows.append({"symbol":key,"name":name,"group":group,"unit":unit,"price":price,
+                    "reference":reference,"pct":round((price/reference-1)*100,3),"market_time":stamp.isoformat(),
+                    "close_date":None,"close":None,"close_pct":None,"url":SINA_HQ+code,
+                    "provider":"新浪财经", "instrument_type":"fx_spot",
                     "change_basis":"源端前收价", "delay_minutes":None})
             elif code in SINA_CFD and len(f) >= 14:
                 price, reference = number(f[0]), number(f[7])
@@ -155,11 +176,11 @@ def context(rows):
 class GlobalMarket:
     def __init__(self, cache, client):
         self.cache, self.client = cache, client
-        self.limit = asyncio.Semaphore(2)
+        self.limit = asyncio.Semaphore(4)
         self.yahoo_after = 0.0
 
     async def sina(self, current):
-        url = SINA_HQ + ",".join((*SINA_CASH, *SINA_CFD))
+        url = SINA_HQ + ",".join((*SINA_CASH, *SINA_FX, *SINA_CFD))
         try:
             raw = await self.client.get(url, headers={"Referer":"https://finance.sina.com.cn/"})
             raw.raise_for_status()
@@ -191,7 +212,7 @@ class GlobalMarket:
         raise Unavailable("Yahoo Finance · " + " / ".join(dict.fromkeys(errors)))
 
     async def snapshot(self, current, *, wait=False):
-        sina = await self.cache.get("live:global:sina-batch", 60, lambda: self.sina(current), defer=not wait, retry_delay=120)
+        sina = await self.cache.get("live:global:sina-batch", 60, lambda: self.sina(current), defer=not wait, retry_delay=60)
         sina_all = {r["symbol"]: r for r in sina["data"] or []}
         sina_fresh = not sina["is_stale"] or sina["error"] == "后台采集中"
         sina_cash = {k: v for k, v in sina_all.items() if k in INSTRUMENTS} if sina_fresh else {}
@@ -200,7 +221,7 @@ class GlobalMarket:
             if symbol in sina_cash:
                 return {**sina, "data": sina_cash[symbol]}
             return await self.cache.get(f"live:global:{symbol}", 180,
-                lambda: self.quote(symbol, current), defer=not wait, retry_delay=900)
+                lambda: self.quote(symbol, current), defer=not wait, retry_delay=60)
 
         packets = await asyncio.gather(*(one(symbol) for symbol in INSTRUMENTS))
         rows = []
