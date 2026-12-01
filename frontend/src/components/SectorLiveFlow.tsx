@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {init, use, type EChartsCoreOption} from 'echarts/core';
 import {BarChart, LineChart, GraphChart, TreemapChart} from 'echarts/charts';
 import {GridComponent, LegendComponent, MarkPointComponent, TooltipComponent} from 'echarts/components';
@@ -30,7 +30,7 @@ function Chart({option,label,onSelect}:{option:EChartsCoreOption;label:string;on
     if(!canvas.current)return;
     const node=canvas.current, instance=init(node);
     chart.current=instance;
-    const resize=new ResizeObserver(()=>instance.resize());
+    const resize=new ResizeObserver(()=>{if(node.clientWidth>0&&node.clientHeight>0)instance.resize()});
     resize.observe(node);
     instance.on('click', (event:{data?:unknown})=>{
       const data=event.data;
@@ -79,6 +79,15 @@ function barsChart(boards:Board[]):EChartsCoreOption{
     xAxis:{...axis,type:'value'},yAxis:{...axis,type:'category',axisLabel:{color:ink,fontSize:10,width:90,overflow:'truncate'},data:rows.map(r=>r.name)},
     series:[{type:'bar',data:rows.map(r=>({boardCode:r.code,value:unit(r.main_net),itemStyle:{color:r.main_net>0?red:green}}))}]};
 }
+function spheresChart(boards:Board[]):EChartsCoreOption{
+  const top=boards.slice(0,20);
+  const peak=Math.max(1,...top.map(x=>Math.abs(x.main_net)));
+  return {tooltip:{...chartTip,formatter:'{b}'},series:[{
+    type:'graph',layout:'force',roam:true,force:{repulsion:210,gravity:.13},draggable:true,
+    data:top.map(r=>({name:r.name,boardCode:r.code,value:r.main_net,
+      symbolSize:18+54*Math.sqrt(Math.abs(r.main_net)/peak),
+      label:{show:true,color:ink},itemStyle:{color:fill(r.pct)}}))}]};
+}
 
 export function SectorLiveFlow({mode,revision,openStock,embedded=false}:{mode:Mode;revision:number;
   openStock:(code:string)=>void;embedded?:boolean}){
@@ -86,12 +95,16 @@ export function SectorLiveFlow({mode,revision,openStock,embedded=false}:{mode:Mo
   const [selected,setSelected]=useState('');
   const [view,setView]=useState<'map'|'lines'|'bars'|'spheres'>('map');
   const path='/api/sectors/live-flow?kind='+kind;
-  const feed=useFeed<Data>(path,mode,5000,revision);
+  const feed=useFeed<Data>(path,mode,15_000,revision);
   const memberFeed=useFeed<Data>(selected?path+'&board='+encodeURIComponent(selected):null,mode,25_000,revision);
   const result=feed?.data, boards=result?.items??[], series=result?.series??[];
   const board=boards.find(r=>r.code===selected);
   const members=memberFeed?.data?.drilldown?.items??[];
-  const marks=series.flatMap(s=>s.marks.map(m=>({board:s.name,...m}))).sort((a,b)=>b.t.localeCompare(a.t)).slice(0,8);
+  const marks=useMemo(()=>view==='lines'?series.flatMap(s=>s.marks.map(m=>({board:s.name,...m}))).sort((a,b)=>b.t.localeCompare(a.t)).slice(0,8):[],[view,series]);
+  const mapOption=useMemo(()=>view==='map'?mapChart(boards,selected):null,[view,boards,selected]);
+  const linesOption=useMemo(()=>view==='lines'?linesChart(series):null,[view,series]);
+  const spheresOption=useMemo(()=>view==='spheres'?spheresChart(boards):null,[view,boards]);
+  const barsOption=useMemo(()=>view==='bars'?barsChart(boards):null,[view,boards]);
   return <section id={embedded?undefined:'sector-live'} className={embedded?'sector-stream-inline':'panel research'}>
     {!embedded&&<header className="research-head"><div><h2>板块资金动态</h2>
       <p>板块净额对比与分时轮动。图中资金净额是数据源的估算口径。</p></div></header>}
@@ -105,18 +118,14 @@ export function SectorLiveFlow({mode,revision,openStock,embedded=false}:{mode:Mo
       <span className="badge" role="status">{feed?.error?'接口暂不可用':stateLabel[result?.status??'waiting']??'等待可用数据'}</span>
     </div>
     {boards.length?<><div className="research-foot">{result?.source??feed?.source??'来源待核对'} · {result?.day??'日期待核对'} · {result?.market_time?timeText(result.market_time):'上游未给出可核对时标'} · 覆盖 {result?.covered} / {result?.total||'未公布'} 个板块</div>
-      {view==='map'&&<><p className="research-foot">面积按榜内成交额计算。红涨绿跌，边框区分资金方向。</p>
-        {boards.some(r=>r.amount!=null&&r.amount>0)?<Chart option={mapChart(boards,selected)} label="成交额加权板块热力图" onSelect={setSelected}/>:<p className="empty">成交额缺失，可通过板块列表下钻。</p>}</>}
-      {view==='lines'&&<>{series.some(s=>s.points.length>1)?<Chart option={linesChart(series)} label="板块分时资金曲线"/>:
+      {view==='map'&&mapOption&&<><p className="research-foot">面积按榜内成交额计算。红涨绿跌，边框区分资金方向。</p>
+        {boards.some(r=>r.amount!=null&&r.amount>0)?<Chart option={mapOption} label="成交额加权板块热力图" onSelect={setSelected}/>:<p className="empty">成交额缺失，可通过板块列表下钻。</p>}</>}
+      {view==='lines'&&linesOption&&<>{series.some(s=>s.points.length>1)?<Chart option={linesOption} label="板块分时资金曲线"/>:
         <p className="empty">等待至少两次已校验的分时资金记录。</p>}
         {!!marks.length&&<div className="research-foot">{marks.map((m,i)=><div key={i}>{timeText(m.t)} · {m.board} · {m.label}</div>)}</div>}</>}
-      {view==='spheres'&&<><p className="research-foot">气泡面积随主力净额绝对值变化，颜色表示涨跌。可拖动气泡，点击查看成分股。</p>
-        <Chart label="板块资金气泡" onSelect={setSelected} option={{tooltip:{...chartTip,formatter:'{b}'},series:[{
-          type:'graph',layout:'force',roam:true,force:{repulsion:210,gravity:.13},draggable:true,
-          data:boards.slice(0,20).map(r=>({name:r.name,boardCode:r.code,value:r.main_net,
-            symbolSize:18+54*Math.sqrt(Math.abs(r.main_net)/Math.max(1,...boards.map(x=>Math.abs(x.main_net)))),
-            label:{show:true,color:ink},itemStyle:{color:fill(r.pct)}}))}]}}/></>}
-      {view==='bars'&&<><Chart option={barsChart(boards)} label="板块资金净额对比" onSelect={setSelected}/>
+      {view==='spheres'&&spheresOption&&<><p className="research-foot">气泡面积随主力净额绝对值变化，颜色表示涨跌。可拖动气泡，点击查看成分股。</p>
+        <Chart label="板块资金气泡" onSelect={setSelected} option={spheresOption}/></>}
+      {view==='bars'&&barsOption&&<><Chart option={barsOption} label="板块资金净额对比" onSelect={setSelected}/>
         <p className="research-foot">按板块分别比较净流入与净流出。公开净额无法追踪同一笔资金从哪个板块转入。</p></>}
       <div className="research-bar"><label>查看板块成分<select value={board?selected:''} onChange={e=>setSelected(e.target.value)}>
         <option value="">选择板块</option>{boards.map(r=><option key={r.code} value={r.code}>{r.name}</option>)}</select></label>

@@ -212,7 +212,7 @@ function App(){
   const pollAlerts=(inOverview&&showPanel('alerts'))||audio||notify;
   const alerts=useFeed<Alert[]>(pollAlerts?'/api/alerts?codes='+watched+'&client='+client+'&kind='+kind+'&'+rules:null,mode,quoteInterval,revision,undefined,{pauseHidden:!(audio||notify)});
   const rows=ranking?.data?.items??[];
-  const maxSectorNet=rows.length?Math.max(1,...rows.map(x=>Math.abs(x.main_net))):1;
+  const activeView=!stockSelected&&view==='micro'?'kline':view;
   const bars=chart?.data?.items??[];
   const lastBar=bars.at(-1);
   const moodData=mood?.data;
@@ -457,12 +457,12 @@ function App(){
           </div>
           <div className={'column center-col '+(layout.sectorFirst?'sector-first':'')}>
           {show('price')&&<Panel id="price" className="price-panel" kicker="PRICE ACTION" title={<>{current?.name??indices.find(x=>x[0]===selected)?.[1]??selected.slice(2)} <small>{selected.toUpperCase()}</small></>}
-            actions={<Tabs label="走势类型" items={[[ 'kline','K线'],['line','分时'],['macd','MACD'],['rsi','RSI'],...(stockSelected?[['micro','十维指标']]:[])]} value={view} onChange={v=>{setView(v as typeof view);if(v==='line')setPeriod('m1')}}/>}>
+            actions={<Tabs label="走势类型" items={[[ 'kline','K线'],['line','分时'],['macd','MACD'],['rsi','RSI'],...(stockSelected?[['micro','十维指标']]:[])]} value={activeView} onChange={v=>{setView(v as typeof view);if(v==='line')setPeriod('m1')}}/>}>
             <div className="hero"><strong className={tone(current?.pct)}>{fmt(current?.price)}</strong><span className={tone(current?.pct)}>{percent(current?.pct)}</span><small>成交额 {money(current?.amount)}</small></div>
             <div className="chart-controls"><Tabs label="K线周期" items={periods} value={period} onChange={setPeriod}/><label className="muted">复权 <select aria-label="复权" disabled={periods.slice(0,5).some(x=>x[0]===period)||indices.some(x=>x[0]===selected)} value={adjust} onChange={e=>setAdjust(e.target.value)}><option value="qfq">前复权</option><option value="hfq">后复权</option><option value="none">不复权</option></select></label></div>
             <div className="chart-meta"><span className="ma5">MA5 {fmt(lastBar?.ma5)}</span><span className="ma20">MA20 {fmt(lastBar?.ma20)}</span>
               <span>RSI {fmt(lastBar?.rsi)}</span><span>MACD {fmt(lastBar?.macd,3)}</span><span className="chart-help">滚轮缩放 · 拖动查看</span></div>
-            <div className="price-chart">{view==='micro'?(stockSelected?<MicroIndicators code={selected} mode={mode} revision={revision}/>:<Empty text="请选择个股"/>):bars.length?<Suspense fallback={<Empty text="正在加载图表"/>}><PriceChart signals={chart?.data?.signals} bars={bars} view={view} period={period} volumeUnit={chart?.data?.volume_unit??'手'}/></Suspense>:<Empty text={chart?.error||'正在读取价格序列'}/>}</div>
+            <div className="price-chart">{activeView==='micro'?<MicroIndicators code={selected} mode={mode} revision={revision}/>:bars.length?<Suspense fallback={<Empty text="正在加载图表"/>}><PriceChart signals={chart?.data?.signals} bars={bars} view={activeView} period={period} volumeUnit={chart?.data?.volume_unit??'手'}/></Suspense>:<Empty text={chart?.error||'正在读取价格序列'}/>}</div>
             <div className="subnav"><Tabs label="个股详情" value={detail} onChange={setDetail} items={[[ 'summary','走势摘要'],['flow','主力资金']]}/>
               {detail==='flow'&&<Tabs label="资金序列" value={flowSpan} onChange={setFlowSpan} items={[[ 'minute','当日'],['day','日级']]}/>}
               {stockSelected&&<><button className="btn" onClick={trackCurrent}>{tracked.some(r=>r.code===selected)?'查看追踪':'追踪个股'}</button>

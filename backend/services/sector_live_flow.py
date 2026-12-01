@@ -107,9 +107,17 @@ class SectorLiveFlow:
     async def collect(self, kind, current):
         async with self.running[kind]:
             authorized, source = await self.authorized_boards(kind, current)
-            packets = [authorized] if authorized else await asyncio.gather(*(
-                self.market.get("live", "sectors", 5, kind, "today", order, True) for order in ("inflow", "outflow")
-            ))
+            if authorized:
+                packets = [authorized]
+            else:
+                inflow = await self.market.get("live", "sectors", 15, kind, "today", "inflow", True)
+                inflow_data = inflow.get("data") or {}
+                inflow_total = inflow_data.get("total")
+                complete = (not inflow.get("is_stale") and type(inflow_total) is int
+                            and 0 < inflow_total <= len(inflow_data.get("items") or []))
+                packets = [inflow] if complete else [
+                    inflow, await self.market.get("live", "sectors", 15, kind, "today", "outflow", True)
+                ]
             current = max(current, now())
             rows, verified, total, top_verified = board_rows(packets, current)
             prior = self.saved(kind)
@@ -170,7 +178,7 @@ class SectorLiveFlow:
     def request(self, kind, current):
         existing = self.requests.get(kind)
         clock = asyncio.get_running_loop().time()
-        if (existing and not existing.done()) or clock - self.requested_at.get(kind, -1e9) < 5:
+        if (existing and not existing.done()) or clock - self.requested_at.get(kind, -1e9) < 15:
             return
         self.requested_at[kind] = clock
 
@@ -264,4 +272,4 @@ class SectorLiveFlow:
                         await asyncio.gather(*(self.collect(kind, current) for kind in self.running))
             except Exception:
                 logging.getLogger("pulse").exception("板块资金采集失败")
-            await asyncio.sleep(5)
+            await asyncio.sleep(20)

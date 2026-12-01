@@ -389,28 +389,38 @@ class HotMoneySimulator:
     def __init__(self, inputs):
         self.inputs = inputs
         self.lock = asyncio.Lock()
-        self.previous = None
         self.cache = None
-        self.cache_day = None
+        self.cache_key = None
+        self.cache_error = None
 
     async def snapshot(self, current):
         return await self.inputs.read(f"live/{current.date().isoformat()}.json", 4_000_000)
 
     async def report(self, current, continuous, requested=()):
-        (bundle, history_error), (snapshot, live_error) = await asyncio.gather(
-            self.inputs.read("backtest.json", 24_000_000), self.snapshot(current),
+        (stamp, history_error), (snapshot, live_error) = await asyncio.gather(
+            self.inputs.stat("backtest.json", 24_000_000), self.snapshot(current),
         )
-        async with self.lock:
-            as_of = (current.date().isoformat(), current.strftime("%H:%M") >= "15:15")
-            if bundle is not self.previous or as_of != self.cache_day:
-                self.previous, self.cache_day, self.cache = bundle, as_of, None
-                if bundle:
-                    try:
-                        self.cache = await asyncio.to_thread(backtest_archive, bundle, current)
-                    except (ValueError, TypeError, OverflowError):
-                        pass
-        if bundle and self.cache is None:
-            history_error = "历史输入格式不符或不足 485 个完整会话"
+        as_of = (current.date().isoformat(), current.strftime("%H:%M") >= "15:15")
+        if stamp is None:
+            async with self.lock:
+                self.cache = None
+                self.cache_key = None
+                self.cache_error = history_error
+        elif (stamp, as_of) != self.cache_key:
+            async with self.lock:
+                if (stamp, as_of) != self.cache_key:
+                    bundle, read_error = await self.inputs.read("backtest.json", 24_000_000, cache=False)
+                    computed = None
+                    if bundle:
+                        try:
+                            computed = await asyncio.to_thread(backtest_archive, bundle, current)
+                        except (ValueError, TypeError, OverflowError):
+                            pass
+                    self.cache = computed
+                    self.cache_key = (stamp, as_of)
+                    self.cache_error = None if computed else (read_error or "历史输入格式不符或不足 485 个完整会话")
+        if self.cache is None and self.cache_error:
+            history_error = self.cache_error
         rows = live_rows(snapshot, current) if continuous else []
         rows.sort(key=lambda row: (row["code"] not in requested, not row["styles"],
                                    -(finite(row.get("amount")) or 0), row["code"]))

@@ -156,7 +156,7 @@ class CapitalProfiler:
         (snapshot, error), quote_packet, flow_packet = await asyncio.gather(
             self.inputs.read(f"capital/{code}.json", 512_000),
             self.market.quotes("live", (code,), show_saved=True),
-            self.market.get("live", "stock_flow", 90, code, "day", defer=True),
+            self.market.get("live", "stock_flow", 600, code, "day", defer=True),
         )
         current = max(current, timestamp(quote_packet.get("fetched_at")) or current)
         snapshot = snapshot or {}

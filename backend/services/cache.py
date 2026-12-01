@@ -16,13 +16,17 @@ class Cache:
         self.db.execute("CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, payload TEXT, saved TEXT)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_saved ON snapshots(saved DESC)")
         self.db.execute("CREATE TABLE IF NOT EXISTS history (key TEXT, at TEXT, payload TEXT, PRIMARY KEY (key, at))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS owner_backup (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER, payload TEXT)")
         self.db.commit()
+        self._backup_ready = True
         self.hits = self.misses = 0
         self.last_fetch_ms = None
         self.entries = {}
         self.errors = {}
         self.tasks = {}
         self._prefix_keys: dict[str, set[str]] = {}
+        self._trim_counts: dict[str, int] = {}
+        self._snapshot_writes = 0
 
     def lookup(self, key):
         if key not in self.entries:
@@ -59,10 +63,12 @@ class Cache:
             previous = self.entries.get(key)
             if payload["mode"] == "live" and (previous is None or previous[1]["fetched_at"] != payload["fetched_at"]
                                               or previous[1]["data"] != payload["data"]):
+                self._snapshot_writes += 1
                 with self.db:
                     self.db.execute("INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?)",
                                     (key, json.dumps(payload, ensure_ascii=False, allow_nan=False), payload["fetched_at"]))
-                    self.db.execute("DELETE FROM snapshots WHERE key IN (SELECT key FROM snapshots ORDER BY saved DESC LIMIT -1 OFFSET 1200)")
+                    if self._snapshot_writes % 32 == 1:
+                        self.db.execute("DELETE FROM snapshots WHERE key IN (SELECT key FROM snapshots ORDER BY saved DESC LIMIT -1 OFFSET 1200)")
             self.entries[key] = (expires, payload)
             if len(self.entries) > 1400:
                 oldest = min(self.entries, key=lambda k: self.entries[k][0])
@@ -96,12 +102,26 @@ class Cache:
         trimmed: dict[str, int] = {}
         with self.db:
             for key, stamp, payload, keep in entries:
-                self.db.execute(verb + " INTO history VALUES (?, ?, ?)",
-                                (key, stamp, json.dumps(payload, ensure_ascii=False, allow_nan=False)))
-                trimmed[key] = min(trimmed.get(key, keep), keep)
+                cur = self.db.execute(verb + " INTO history VALUES (?, ?, ?)",
+                                      (key, stamp, json.dumps(payload, ensure_ascii=False, allow_nan=False)))
+                if not replace and cur.rowcount == 0:
+                    continue
+                stride = max(1, min(32, keep // 10))
+                if key not in self._trim_counts:
+                    self._trim_counts[key] = 0
+                    trimmed[key] = min(trimmed.get(key, keep), keep)
+                else:
+                    count = self._trim_counts[key] + 1
+                    if count >= stride:
+                        self._trim_counts[key] = 0
+                        trimmed[key] = min(trimmed.get(key, keep), keep)
+                    else:
+                        self._trim_counts[key] = count
             for key, keep in trimmed.items():
                 self.db.execute("DELETE FROM history WHERE key = ? AND at IN "
                                 "(SELECT at FROM history WHERE key = ? ORDER BY at DESC LIMIT -1 OFFSET ?)", (key, key, keep))
+        if len(self._trim_counts) > 2000:
+            self._trim_counts.clear()
 
     def prune_prefix(self, prefix, max_keys, *, exclude=()):
         """Keep at most max_keys distinct keys under a dynamic prefix to bound volume usage."""
@@ -116,6 +136,8 @@ class Cache:
         if stale_keys:
             with self.db:
                 self.db.executemany("DELETE FROM history WHERE key = ?", ((k,) for k in stale_keys))
+            for k in stale_keys:
+                self._trim_counts.pop(k, None)
         self._prefix_keys[prefix] = set(dynamic_keys[:max_keys])
         return len(stale_keys)
 
@@ -135,6 +157,17 @@ class Cache:
     def history(self, key, limit=120):
         return [(at, json.loads(data)) for at, data in self.db.execute(
             "SELECT at, payload FROM history WHERE key = ? ORDER BY at DESC LIMIT ?", (key, limit)).fetchall()]
+
+    def history_at(self, key, stamps):
+        stamps = tuple(dict.fromkeys(stamps))
+        if not stamps:
+            return {}
+        marks = ",".join("?" for _ in stamps)
+        rows = self.db.execute(
+            f"SELECT at, payload FROM history WHERE key = ? AND at IN ({marks})",
+            (key, *stamps),
+        ).fetchall()
+        return {at: json.loads(data) for at, data in rows}
 
     async def close(self):
         tasks = list(self.tasks.values())

@@ -17,12 +17,13 @@ const states:Record<string,string>={complete:'完整报告',partial:'部分数�
 
 export function Premarket({revision,openChart}:{revision:number;openChart:(code:string)=>void}){
   const [day,setDay]=useState('latest');
-  const feed=useFeed<Report>('/api/reports/'+day,'live',60_000,revision);
+  const feed=useFeed<Report>('/api/reports/'+encodeURIComponent(day),'live',60_000,revision);
   const archive=useFeed<Pick<Report,'day'|'generated_at'|'status'>[]>('/api/reports','live',60_000,revision);
   const status=useFeed<Status>('/api/reports/status','live',30_000,revision);
-  const briefs=useFeed<{slot:string;title:string;record:{at:string;lines:string[];scheduled_for?:string;late?:boolean;status?:string}|null}[]>(
-    '/api/reports/briefs'+(day==='latest'?'':'?day='+day),'live',60000,revision);
   const report=feed?.data;
+  const briefDay=day==='latest'?(report?.day??''):day;
+  const briefs=useFeed<{slot:string;title:string;record:{at:string;lines:string[];scheduled_for?:string;late?:boolean;status?:string}|null}[]>(
+    '/api/reports/briefs'+(briefDay?'?day='+encodeURIComponent(briefDay):''),'live',60000,revision);
   const schedule=status?.data;
   const renderWorld=(rows:WorldQuote[])=><div className="report-world-grid">{rows.map(q=>{
     const href=externalUrl(q.url);

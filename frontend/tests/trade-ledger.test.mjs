@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {emptyPlan,estimateBoardLots,fillError,mergeTradeReview,parseTradeReview,summarize} from '../src/trade-ledger.ts';
+import {emptyPlan,estimateBoardLots,fillError,mergeTradeReview,parseTradeReview,summarize,validateWorkspaceBackup} from '../src/trade-ledger.ts';
 
 test('position estimate rounds down without inventing an affordable board lot',()=>{
   assert.deepEqual(estimateBoardLots('100000','12.55','25'),{lots:19,shares:1900,gross:23845});
@@ -49,4 +49,17 @@ test('summarize guards against unbalanced sells without producing NaN',()=>{
   assert.equal(result.basis,0);
   assert.equal(result.average,null);
   assert.ok(Number.isFinite(result.realized));
+});
+
+test('workspace backup validator rejects null rule items and oversized plans without TypeError',()=>{
+  const valid={
+    version:1,
+    watch:['sh600519'],
+    rules:[{code:'sh600519',name:'贵州茅台',note:'',upper:null,lower:null,baseline:null,samples:[],events:[]}],
+    plans:{'live:sh600519':{budget:100000,stages:[],fills:[{side:'buy',price:1500,quantity:100,fee:5,day:'2026-11-10'}]}},
+  };
+  assert.equal(validateWorkspaceBackup(valid,'2026-11-11'),valid);
+  assert.throws(()=>validateWorkspaceBackup({...valid,rules:[null]},'2026-11-11'),/备份结构或数量无效/);
+  const tooManyPlans=Object.fromEntries(Array.from({length:301},(_,i)=>[`live:sh60${String(i).padStart(4,'0')}`,emptyPlan]));
+  assert.throws(()=>validateWorkspaceBackup({...valid,plans:tooManyPlans},'2026-11-11'),/备份结构或数量无效/);
 });
