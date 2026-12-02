@@ -165,7 +165,7 @@ class CapitalProfiler:
         if self.archive and not flow_packet.get("data"):
             archived_rows = self.archive.stock_series(code, cutoff_day=day)
             if archived_rows:
-                flow_packet = {"data": archived_rows, "is_stale": False, "source": "新浪财经历史资金档案（180日）"}
+                flow_packet = {"data": archived_rows, "is_stale": archived_rows[-1]["t"] != day, "source": "新浪财经历史资金档案（180日）"}
         today = next((report for report in reports if report["day"] == day), None)
         features = snapshot.get("features")
         if not isinstance(features, dict) or not present_time(features.get("observed_at"), current):

@@ -627,6 +627,26 @@ class FundFlowArchiveAnd180DayTests(unittest.IsolatedAsyncioTestCase):
         finally:
             conn.close()
 
+    def test_archive_window_uses_exchange_sessions_for_sparse_series(self):
+        from backend.services.fund_flow_archive import FundFlowArchive
+
+        archive = FundFlowArchive(path=None)
+        archive._loaded = True
+        archive.sessions = [f"2026-11-{day:02d}" for day in (16, 17, 18, 19, 20, 23)]
+        archive.stocks["sh600001"] = {
+            "code": "sh600001", "name": "样本", "series": [[0, 1000, 1500, 1, 2, 10, 150],
+                                    [5, 20, 25, 1, 2, 10, 5]],
+        }
+        current = archive.rankings("stock", 5)["items"][0]
+        self.assertEqual((current["days"], current["main_net"], current["streak"]), (1, 20, 1))
+        self.assertEqual(archive.stock_summary("sh600001")["windows"]["5"]["main_net"], 20)
+        old = archive.rankings("stock", 5, cutoff_day="2026-11-20")["items"][0]
+        self.assertEqual(old["main_net"], 1000)
+        self.assertEqual(old["streak"], 0)
+        archived = archive.stock_series("sh600001")[-1]
+        self.assertIsNone(archived["super_net"])
+        self.assertIsNone(archived["small_net"])
+
     async def test_live_180d_stock_flow_fallback_and_sector_flow_day(self):
         seen_params = {}
         fail_sina = False
@@ -664,6 +684,8 @@ class FundFlowArchiveAnd180DayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen_params["sina"]["daima"], "sh600519")
             self.assertEqual([r["t"] for r in res["data"]], ["2026-11-28", "2026-12-01"])
             self.assertEqual(res["data"][-1]["sector_net"], 520000000.0)
+            self.assertIsNone(res["data"][-1]["super_net"])
+            self.assertIsNone(res["data"][-1]["small_net"])
 
             provider.em_cooldowns.clear()
             sec_res = await provider.sector_flow_day("BK0477")
