@@ -55,12 +55,12 @@ CORE_STOCKS = (
 )
 
 
-def num(val, default=0.0):
+def num(val):
     try:
         v = float(val)
-        return v if math.isfinite(v) else default
+        return v if math.isfinite(v) else None
     except (TypeError, ValueError):
-        return default
+        return None
 
 
 def norm_board_name(name: str) -> str:
@@ -173,14 +173,13 @@ async def main():
             for r in rows if isinstance(rows, list) else []:
                 d = r.get("opendate")
                 if d in day_to_idx:
+                    main, net, ratio, change = (
+                        num(r.get(k)) for k in ('r0_net', 'netamount', 'r0_ratio', 'avg_changeratio'))
+                    if None in (main, net, ratio, change):
+                        continue
                     idx = day_to_idx[d]
-                    by_idx[idx] = [
-                        idx,
-                        round(num(r.get("r0_net")), 2),
-                        round(num(r.get("netamount")), 2),
-                        round(num(r.get("r0_ratio")) * 100, 4),
-                        round(num(r.get("avg_changeratio")) * 100, 3),
-                    ]
+                    by_idx[idx] = [idx, round(main, 2), round(net, 2), round(ratio * 100, 4),
+                                   round(change * 100, 3)]
             series = [by_idx[i] for i in sorted(by_idx)]
             if not series:
                 return None
@@ -255,19 +254,13 @@ async def main():
             for r in rows if isinstance(rows, list) else []:
                 d = r.get("opendate")
                 if d in day_to_idx:
-                    close = num(r.get("trade"), -1.0)
-                    if close <= 0:
+                    main, net, ratio, change, close, sector_net = (
+                        num(r.get(k)) for k in ('r0_net', 'netamount', 'r0_ratio', 'changeratio', 'trade', 'cate_na'))
+                    if None in (main, net, ratio, change, close, sector_net) or close <= 0:
                         continue
                     idx = day_to_idx[d]
-                    by_idx[idx] = [
-                        idx,
-                        round(num(r.get("r0_net")), 2),
-                        round(num(r.get("netamount")), 2),
-                        round(num(r.get("r0_ratio")) * 100, 4),
-                        round(num(r.get("changeratio")) * 100, 3),
-                        round(close, 3),
-                        round(num(r.get("cate_na")), 2),
-                    ]
+                    by_idx[idx] = [idx, round(main, 2), round(net, 2), round(ratio * 100, 4),
+                                   round(change * 100, 3), round(close, 3), round(sector_net, 2)]
             series = [by_idx[i] for i in sorted(by_idx)]
             if len(series) < 30:
                 return None

@@ -903,7 +903,7 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
         if mode == "demo":
             return await job
         packet, clock = await asyncio.gather(job, market.clock(mode))
-        if span == "day" and transport is None:
+        if span == "day":
             archive = req.app.state.flow_archive
             cutoff = clock["latest_day"] or clock["time"][:10]
             merged = archive.merge_stock_daily(code, packet.get("data"), cutoff)
@@ -940,7 +940,7 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
             return await market.get("demo", "sector_flow_day", 300, board)
         packet, clock = await asyncio.gather(market.get("live", "sector_flow_day", 900, board), market.clock("live"))
         if packet.get("data"):
-            return packet
+            return describe_flow(packet, clock, "day")
         board_name = name
         if not board_name:
             cached = market.cache.lookup(f"live:sectors:{kind}:{period}:{order}")
@@ -951,11 +951,12 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
         sec, rows = req.app.state.flow_archive.sector_series(board=board, name=board_name, cutoff_day=cutoff)
         if rows:
             meta = req.app.state.flow_archive.status()
-            return {
+            archived = {
                 **market.local("live", rows, meta.get("source") or "新浪财经板块资金（180日）"),
                 "source_url": meta.get("source_url"),
                 "market_time": rows[-1]["t"],
             }
+            return describe_flow(archived, clock, "day")
         return packet
 
     @api.get("/api/fund-flow/archive")

@@ -1,6 +1,7 @@
 """180-trading-day verified A-share individual stock & sector fund-flow archive."""
 from __future__ import annotations
 
+from bisect import bisect_right
 import gzip
 import hashlib
 import json
@@ -26,6 +27,18 @@ def _streak(values: list[float]) -> int:
         else:
             break
     return count if positive else -count
+
+
+def _session_streak(points, end):
+    # A missing exchange session ends a consecutive-day run.
+    nets = []
+    for point in reversed(points):
+        if point[0] >= end:
+            continue
+        if point[0] != end - len(nets) - 1:
+            break
+        nets.append(point[1])
+    return _streak(nets[::-1])
 
 
 class FundFlowArchive:
@@ -122,10 +135,10 @@ class FundFlowArchive:
                 "pct": pct,
                 "close": close,
                 "sector_net": sector_net,
-                "super_net": main_net,
+                "super_net": None,
                 "large_net": None,
                 "mid_net": None,
-                "small_net": round(net_amount - main_net, 2),
+                "small_net": None,
             })
         return out
 
@@ -144,9 +157,12 @@ class FundFlowArchive:
         if not rows:
             return None
         stk = self.stocks.get(code)
+        sessions = sorted(set(self.sessions).union(row["t"] for row in rows))
+        end = bisect_right(sessions, cutoff_day or sessions[-1])
         horizons = {}
         for w in WINDOWS:
-            sub = rows[-w:]
+            first_day = sessions[max(0, end - w)]
+            sub = [r for r in rows if r["t"] >= first_day]
             nets = [r["main_net"] for r in sub if r.get("main_net") is not None]
             inflow_days = sum(v > 0 for v in nets)
             horizons[str(w)] = {
@@ -155,10 +171,10 @@ class FundFlowArchive:
                 "inflow_days": inflow_days,
                 "inflow_ratio": round(inflow_days / len(nets) * 100, 1) if nets else None,
             }
-        recent20 = rows[-20:]
+        recent20 = [r for r in rows if r["t"] >= sessions[max(0, end - 20)]]
         resonance_20 = sum((r.get("main_net") or 0) > 0 and (r.get("sector_net") or 0) > 0 for r in recent20)
         has_sector = any(r.get("sector_net") is not None for r in recent20)
-        all_nets = [r["main_net"] for r in rows if r.get("main_net") is not None]
+        by_day = {r["t"]: r.get("main_net") for r in rows}
         return {
             "code": code,
             "name": stk["name"] if stk else None,
@@ -166,7 +182,7 @@ class FundFlowArchive:
             "from_day": rows[0]["t"],
             "to_day": rows[-1]["t"],
             "covered_days": len(rows),
-            "streak": _streak(all_nets),
+            "streak": _streak([by_day.get(d) or 0 for d in sessions[:end]]),
             "resonance_days_20": resonance_20 if has_sector else None,
             "windows": horizons,
         }
@@ -210,10 +226,12 @@ class FundFlowArchive:
             return {"status": "unavailable", "items": [], "meta": self.status()}
         window = window if window in WINDOWS else 20
         sessions = self.sessions
+        end = bisect_right(sessions, cutoff_day) if cutoff_day else len(sessions)
+        start = max(0, end - window)
         items = []
         if kind == "stock":
             for stk in self.stocks.values():
-                pts = [p for p in stk["series"] if not cutoff_day or sessions[p[0]] <= cutoff_day][-window:]
+                pts = [p for p in stk["series"] if start <= p[0] < end]
                 if not pts:
                     continue
                 nets = [p[1] for p in pts]
@@ -234,14 +252,14 @@ class FundFlowArchive:
                     "resonance_days": res_days,
                     "period_pct": round((compound - 1.0) * 100, 2),
                     "latest_close": pts[-1][5],
-                    "streak": _streak([p[1] for p in stk["series"] if not cutoff_day or sessions[p[0]] <= cutoff_day]),
+                    "streak": _session_streak(stk["series"], end),
                     "as_of": sessions[pts[-1][0]],
                 })
         else:
             for sec in self.sectors_by_id.values():
                 if sec["kind"] != kind:
                     continue
-                pts = [p for p in sec["series"] if not cutoff_day or sessions[p[0]] <= cutoff_day][-window:]
+                pts = [p for p in sec["series"] if start <= p[0] < end]
                 if not pts:
                     continue
                 nets = [p[1] for p in pts]
@@ -263,7 +281,7 @@ class FundFlowArchive:
                     "inflow_days": inflow_days,
                     "inflow_ratio": round(inflow_days / len(pts) * 100, 1),
                     "period_pct": round((compound - 1.0) * 100, 2),
-                    "streak": _streak([p[1] for p in sec["series"] if not cutoff_day or sessions[p[0]] <= cutoff_day]),
+                    "streak": _session_streak(sec["series"], end),
                     "as_of": sessions[pts[-1][0]],
                 })
         reverse = order == "inflow"

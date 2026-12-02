@@ -384,17 +384,16 @@ class Live:
         for item in payload:
             t = date.fromisoformat(str(item.get("opendate") or "")).isoformat()
             main_net = number(item.get("r0_net"))
-            net_amount = number(item.get("netamount"))
             sector_net = number(item.get("cate_na"))
             if main_net is None:
                 continue
             rows[t] = {
                 "t": t,
                 "main_net": round(main_net, 2),
-                "small_net": round(net_amount - main_net, 2) if net_amount is not None else None,
+                "small_net": None,
                 "mid_net": None,
                 "large_net": None,
-                "super_net": round(main_net, 2),
+                "super_net": None,
                 "sector_net": round(sector_net, 2) if sector_net is not None else None,
             }
         ordered = [rows[k] for k in sorted(rows)][-180:]
