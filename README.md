@@ -1,8 +1,14 @@
-# Pulse A股智能动态盯盘系统 4.2
+# Pulse A股智能动态盯盘系统 4.3
 
 线上入口：https://pulse-a-share-production.up.railway.app/
 
 手机盘前报告：https://pulse-a-share-production.up.railway.app/#premarket
+
+## 4.3 超跌与历史核验
+
+「地量严选」默认使用独立的超跌地量收盘规则，原「地量准备启动」仍可切换查看。两者不共用排名或归档。新增真实快照 TOP20、历史回测 TOP5、T+10 明细与手机卡片。当前行及前120个交易日的量价必须完整，每根历史行情时间必须在当日收盘窗口且不晚于当时可得时间；未知风险、缺数与未成熟收益不补齐。
+
+此模块仍需接入授权的点时历史快照。代码发布成功与数据接入就绪分别验收；`not_configured` 不代表有可用榜单。规则、输入检查和只读线上验收见 [超跌地量说明](docs/oversold-volume.md)。
 
 部署在 Railway，由同一个 FastAPI 服务提供网页、HTTP API、WebSocket 与盘前调度。手机无需与电脑同一局域网；电脑关机不影响云端服务。实际运营商网络可达性仍需在手机上验证。
 

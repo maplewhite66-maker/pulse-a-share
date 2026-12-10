@@ -402,20 +402,24 @@ class Live:
         return response(ordered, "新浪财经个股资金（180日）", url, ordered[-1]["t"], "各交易日主力净额，单位元")
 
     async def stock_flow(self, code, span):
+        try:
+            return await self._eastmoney_stock_flow(code, span)
+        except (Unavailable, ValueError, TypeError, AttributeError, KeyError) as exc:
+            primary_err = exc if isinstance(exc, Unavailable) else Unavailable("东方财富 · 个股资金数据格式异常")
+            if span == "day" and not code.startswith("bj"):
+                try:
+                    return await self._sina_stock_flow_day(code)
+                except (Unavailable, ValueError, TypeError, AttributeError, KeyError):
+                    pass
+            raise primary_err from None
+
+    async def _eastmoney_stock_flow(self, code, span):
         url = FLOW if span == "minute" else FLOW_DAY
         market = {"sh": 1, "sz": 0, "bj": 0}[code[:2]]
         params = {"secid": f"{market}.{code[2:]}", "fields1": "f1,f2,f3,f7",
                   "fields2": "f51,f52,f53,f54,f55,f56,f57"}
         params.update({"klt": 1, "lmt": 0} if span == "minute" else {"lmt": 180})
-        try:
-            payload = await self.em_get(url, params)
-        except Unavailable as primary_err:
-            if span == "day" and not code.startswith("bj"):
-                try:
-                    return await self._sina_stock_flow_day(code)
-                except Exception:
-                    raise primary_err from None
-            raise
+        payload = await self.em_get(url, params)
         node = payload.get("data") or {}
         if str(node.get("code")) != code[2:] or str(node.get("market")) != str(market):
             raise Unavailable("东方财富 · 资金流证券代码或市场不符")
@@ -432,6 +436,8 @@ class Live:
                 t = parsed.replace(tzinfo=SH).isoformat(timespec="seconds")
             else:
                 t = parsed.date().isoformat()
+            if t in rows:
+                raise Unavailable("东方财富 · 个股资金日期重复")
             rows[t] = {"t": t, **dict(zip(("main_net","small_net","mid_net","large_net","super_net"), map(number, values)))}
         rows = sorted(rows.values(), key=lambda row: row["t"])
         if span == "minute" and len({row["t"][:10] for row in rows}) > 1:
