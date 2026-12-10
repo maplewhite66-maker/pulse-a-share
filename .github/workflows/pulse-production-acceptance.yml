@@ -1,95 +1,26 @@
 name: Production acceptance
 on:
-  pull_request:
-    branches: [main]
-permissions: {}
+  workflow_dispatch:
+    inputs:
+      expected_commit:
+        description: Deployed commit to verify (optional)
+        required: false
+        type: string
+permissions:
+  contents: read
 jobs:
   production:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
-    steps:
-      - name: Verify public report, quotes and 180-session fund-flow archive
-        run: |
-          python3 - <<'PY'
-          import datetime, hashlib, json, urllib.request
-          from concurrent.futures import ThreadPoolExecutor
-          base = "https://pulse-a-share-production.up.railway.app"
-          def get(path):
-              with urllib.request.urlopen(base + path, timeout=30) as res:
-                  return res.read(), res.headers
-          def data(path):
-              return json.loads(get(path)[0])
-          h = data("/healthz")
-          assert h["commit"] == "a23e056b6638acd17d3e106cbdde086e20e98224", h
-          print("Production commit", h["commit"], flush=True)
-          def archive():
-              doc = data("/api/fund-flow/archive?kind=industry&window=180")
-              payload = doc["data"]
-              meta = payload["meta"]
-              assert meta["window_days"] == 180 and meta["stock_count"] == 239 and meta["sector_count"] == 160 and meta["point_count"] == 71801, meta
-              assert payload["items"] and all(1 <= row["days"] <= 180 for row in payload["items"])
-              stock = data("/api/fund-flow/archive?target=sh600519")["data"]["series"]
-              assert len(stock) == 180 and stock[-1]["t"] == "2026-12-01"
-              assert stock[-1]["super_net"] is None and stock[-1]["small_net"] is None
-              return {"from": meta["from_day"], "to": meta["to_day"], "stock": meta["stock_count"], "sectors": meta["sector_count"], "observations": meta["point_count"]}
-          def report():
-              latest = data("/api/reports/latest")["data"]
-              assert latest["day"] == "2026-12-02"
-              initial = data("/api/reports/2026-12-02?revision=1")["data"]
-              md, headers = get("/api/reports/latest.md")
-              assert hashlib.sha256(md).hexdigest() == headers["ETag"].strip('"')
-              briefs = data("/api/reports/briefs?day=2026-12-02")["data"]
-              return {"initial": (initial["generated_at"], initial["coverage"]), "latest": (latest.get("revision", 1), latest["coverage"]), "briefs": [(b["slot"], (b.get("record") or {}).get("status")) for b in briefs]}
-          def market():
-              q = data("/api/market/indices")
-              s = data("/api/sectors/ranking")
-              assert len(q["data"]) == 5
-              return {"quote_time": q["market_time"], "quote_stale": q["is_stale"], "sector_stale": s["is_stale"], "sector_error": s["error"]}
-          def page():
-              import re
-              html = get("/")[0].decode()
-              bundle = re.search(r'src="(/assets/index-[^"]+\.js)"', html)[1]
-              assert len(get(bundle)[0]) > 1000
-              return bundle
-          with ThreadPoolExecutor() as pool:
-              for result in pool.map(lambda check: (check.__name__, check()), [archive, report, market, page]):
-                  print(result, flush=True)
-          PY
-  browser:
-    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check mobile and desktop on the public domain
-        run: |
-          python3 -m venv /tmp/pulse-browser
-          /tmp/pulse-browser/bin/pip -q install playwright
-          /tmp/pulse-browser/bin/python -m playwright install chromium
-          /tmp/pulse-browser/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          base = "https://pulse-a-share-production.up.railway.app"
-          with sync_playwright() as p:
-              browser = p.chromium.launch()
-              for width in (390, 1366):
-                  page = browser.new_page(viewport={"width": width, "height": 844}, accept_downloads=True)
-                  errors = []
-                  page.on("pageerror", lambda exc: errors.append(str(exc)))
-                  page.goto(base + "/#sector-live", wait_until="domcontentloaded")
-                  panel = page.locator("#sector-live")
-                  panel.get_by_role("button", name="180日资金档案", exact=True).click()
-                  panel.locator("label").filter(has_text="档案维度").locator("select").select_option("stock")
-                  panel.locator("label").filter(has_text="统计周期").locator("select").select_option("180")
-                  panel.get_by_role("button", name="走势 ↗").first.wait_for()
-                  assert panel.locator("tbody tr").count() > 0
-                  assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-                  print(width, "stock archive table and controls passed", flush=True)
-                  page.goto(base + "/#premarket", wait_until="domcontentloaded")
-                  page.get_by_role("heading", name="开盘之前，先看全局。").wait_for()
-                  link = page.get_by_role("link", name="导出 Markdown ↓")
-                  with page.expect_download() as event:
-                      link.click()
-                  assert event.value.suggested_filename.endswith(".md")
-                  assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-                  assert not errors, errors
-                  print(width, "premarket report and Markdown download passed", flush=True)
-                  page.close()
-          PY
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install websockets==16.1.1
+      - name: Check deployed APIs, source timestamps, isolation and report hashes
+        env:
+          PULSE_EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: python scripts/production_acceptance.py

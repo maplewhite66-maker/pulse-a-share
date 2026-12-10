@@ -100,6 +100,46 @@ class StrategyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             arrays(stock["bars"] + [stock["bars"][-4]], self.days, self.as_of)
 
+    def test_full_120_session_history_cannot_use_60_session_fallback(self):
+        for field in ("missing_bar", "volume", "adj_factor", "close"):
+            with self.subTest(field=field):
+                stock = fixture(self.days)
+                if field == "missing_bar":
+                    stock["bars"].pop(-100)
+                else:
+                    stock["bars"][-100][field] = None
+                f = features(arrays(stock["bars"], self.days, self.as_of))
+                self.assertTrue(np.isfinite(f["vs_peak"][-1]))
+                self.assertFalse(f["history_complete_120"][-1])
+                self.assertFalse(f["history_ready"][-1])
+                self.assertFalse(f["signal"][-1])
+                self.assertEqual(candidate(stock, self.days, self.as_of, "15:15")[1],
+                                 "insufficient_120d_history")
+
+    def test_invalid_historical_quote_time_cannot_feed_indicators_or_backtest(self):
+        day = self.days[-100]
+        for stamp in (None, "2099-01-01T15:00:00+08:00", day + "T15:16:00+08:00",
+                      day + "T14:45:00+08:00", day + "T15:00:00"):
+            with self.subTest(quote_at=stamp):
+                stock = fixture(self.days)
+                stock["bars"][-100]["quote_at"] = stamp
+                data = arrays(stock["bars"], self.days, self.as_of)
+                self.assertTrue(np.isnan(data["close"][-100]))
+                f = features(data)
+                self.assertFalse(f["signal"][-100:].any())
+                self.assertEqual(candidate(stock, self.days, self.as_of, "15:15")[1],
+                                 "insufficient_120d_history")
+
+    def test_120_session_coverage_resumes_only_after_missing_session_rolls_out(self):
+        stock = fixture(self.days)
+        missing = 200
+        stock["bars"].pop(missing)
+        f = features(arrays(stock["bars"], self.days, self.as_of))
+        self.assertFalse(f["history_complete_120"][missing:missing + 121].any())
+        self.assertTrue(f["history_complete_120"][missing + 121])
+        self.assertFalse(f["signal"][missing:missing + 121].any())
+        self.assertEqual(candidate(stock, self.days, self.as_of, "15:15")[1], None)
+
     def test_intraday_quote_cannot_become_close_confirmation(self):
         stock = fixture(self.days)
         day = self.days[-1]
@@ -173,8 +213,55 @@ class StrategyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requested minute"):
                 read_snapshot(root, day, "15:15", moment(day, "15:15:15"))
 
+    def test_snapshot_evaluator_keeps_shared_validation_and_ranking(self):
+        day = self.days[-1]
+        manifest = {"schema_version": 1, "as_of": self.as_of.isoformat(), "source": "合成测试源",
+                    "sessions": self.days, "universe_size": 1}
+        received = []
+
+        def evaluate(record, sessions, stamp, slot):
+            received.append((record["code"], sessions, stamp, slot))
+            return {"code": record["code"], "score": 3, "win_rate": 50,
+                    "mean_return": 1, "max_drawdown": 2}, None
+
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / day
+            folder.mkdir()
+            (folder / "1515.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (folder / "1515.ndjson").write_text(json.dumps(fixture(self.days)) + "\n", encoding="utf-8")
+            result = read_snapshot(root, day, "15:15", self.as_of, evaluator=evaluate)
+            self.assertEqual(received, [("sh600001", self.days, self.as_of, "15:15")])
+            self.assertEqual(result["items"], [{"code": "sh600001", "score": 3, "win_rate": 50,
+                                               "mean_return": 1, "max_drawdown": 2, "rank": 1}])
+            with self.assertRaisesRegex(ValueError, "requested minute"):
+                read_snapshot(root, day, "15:15", moment(day, "15:15:15"), evaluator=evaluate)
+            self.assertEqual(len(received), 1)
+
 
 class SchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_strategy_history_namespaces_remain_separate_on_restart(self):
+        day = "2026-11-20"
+        at = moment(day)
+        cache = Cache(":memory:")
+        market = SimpleNamespace(cache=cache, clock=AsyncMock(return_value={"latest_day": day, "phase": "closed"}))
+
+        def load(root, requested_day, slot, current):
+            return {"day": requested_day, "slot": slot, "as_of": current.isoformat(), "source": root, "items": []}
+
+        original = GroundVolumeEngine(market, "original", loader=load)
+        alternate = GroundVolumeEngine(market, "alternate", loader=load, history_key="live:strategy:test:alternate")
+        try:
+            await original.tick(at)
+            await alternate.tick(at)
+            self.assertEqual(original.results(at, "latest")["result"]["source"], "original")
+            self.assertEqual(alternate.results(at, "latest")["result"]["source"], "alternate")
+            restarted = GroundVolumeEngine(market, "unused", loader=lambda *_: self.fail("already archived"),
+                                           history_key="live:strategy:test:alternate")
+            await restarted.tick(at)
+            self.assertEqual(restarted.results(at, "latest")["result"]["source"], "alternate")
+        finally:
+            await cache.close()
+
     async def test_retries_once_and_keeps_two_slots_separate(self):
         day = "2026-11-20"
         calls = []
@@ -249,7 +336,10 @@ class ApiTests(unittest.TestCase):
             (folder / "1515.ndjson").write_text(json.dumps(fixture(days)) + "\n", encoding="utf-8")
             app = create_app(database=":memory:", access="local", ground_volume_root=root,
                              transport=httpx.MockTransport(lambda _req: httpx.Response(503)))
-            with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+            # This test drives historical ticks explicitly. The real-time loop can
+            # otherwise occupy engine.running during its daily capture window.
+            with patch.object(GroundVolumeEngine, "loop", new_callable=AsyncMock), \
+                 TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
                 with patch.object(app.state.market, "clock", AsyncMock(return_value={"phase":"closed", "latest_day":day})):
                     client.portal.call(app.state.ground_volume.tick, at)
                 url = "/api/strategy/ground-volume-top20"

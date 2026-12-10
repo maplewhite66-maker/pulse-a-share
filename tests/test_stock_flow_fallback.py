@@ -34,3 +34,27 @@ class StockFlowFallbackTests(unittest.IsolatedAsyncioTestCase):
             pkt = await provider.stock_flow("sh600519", "day")
             self.assertEqual(pkt["data"][0]["main_net"], 0)
             provider._sina_stock_flow_day.assert_not_called()
+
+    async def test_failed_fallback_preserves_primary_error(self):
+        for fallback_error in (Unavailable("新浪财经不可用"), ValueError("invalid date")):
+            with self.subTest(fallback_error=type(fallback_error).__name__):
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    provider = Live(client, 0)
+                    primary_error = Unavailable("东方财富 · HTTP 503")
+                    provider.em_get = AsyncMock(side_effect=primary_error)
+                    provider._sina_stock_flow_day = AsyncMock(side_effect=fallback_error)
+                    with self.assertRaises(Unavailable) as raised:
+                        await provider.stock_flow("sh600519", "day")
+                    self.assertIs(raised.exception, primary_error)
+                    provider._sina_stock_flow_day.assert_awaited_once_with("sh600519")
+
+    async def test_beijing_daily_failure_does_not_use_sina_fallback(self):
+        async with httpx.AsyncClient(trust_env=False) as client:
+            provider = Live(client, 0)
+            primary_error = Unavailable("东方财富 · 无个股主力资金数据")
+            provider.em_get = AsyncMock(side_effect=primary_error)
+            provider._sina_stock_flow_day = AsyncMock()
+            with self.assertRaises(Unavailable) as raised:
+                await provider.stock_flow("bj920001", "day")
+            self.assertIs(raised.exception, primary_error)
+            provider._sina_stock_flow_day.assert_not_awaited()

@@ -16,7 +16,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from backend.services.clock import SH, now
 
-HORIZONS = (1, 3, 5)
+HORIZONS = (1, 3, 5, 10)
 BACKTEST_SESSIONS = 485
 WARMUP = 120
 TOP = 20
@@ -24,7 +24,7 @@ RISK_CAP_PCT = 20
 UNLOCK_LIMIT_PCT = 5
 FLOW_LIMIT = .03
 SLOTS = {"14:45": ("14:59", "afternoon"), "15:15": ("16:00", "closed")}
-HISTORY_KEY = "live:strategy:ground-volume:v1"
+HISTORY_KEY = "live:strategy:ground-volume:v2"
 MAINBOARD = re.compile(r"(?:sh60|sz00)\d{4}\Z")
 RISK_NAME = re.compile(r"^(?:\*?ST|退市|[NC](?=[\u4e00-\u9fff]))", re.IGNORECASE)
 SIGNALS = ("MACD", "RSI(6)", "OBV", "小幅净流入")
@@ -131,9 +131,12 @@ def arrays(rows, sessions, cutoff):
             raise ValueError("bar day is not unique or outside the calendar")
         seen.add(day)
         at = timestamp(row.get("known_at"))
+        quote = timestamp(row.get("quote_at"))
         close_cutoff = datetime.combine(date.fromisoformat(day), time(15, 15, 59), SH)
         deadline = cutoff if day == sessions[-1] else close_cutoff
-        if at and at.date().isoformat() == day and at <= deadline and (day == sessions[-1] or at.time() >= time(15)):
+        if (at and quote and at.date().isoformat() == day and quote.date().isoformat() == day
+            and quote <= at <= deadline
+            and (day == sessions[-1] or time(15) <= quote.time() <= at.time())):
             indexed[day] = row
 
     ordered = [indexed.get(day, {}) for day in sessions]
@@ -196,6 +199,11 @@ def features(data, filters=None):
     highs = np.where(valid_price, high * factor, np.nan)
     opens = np.where(valid_price, open_price * factor, np.nan)
     volume = np.where(data["volume"] >= 0, data["volume"], np.nan)
+    # A 60-day fallback is a volume rule, not permission to bypass the full
+    # 120-session history check. Missing exchange sessions remain missing.
+    history_complete_120 = rolling(
+        valid_price & np.isfinite(volume), WARMUP + 1, np.all,
+    ) == 1
     prev60 = lag(rolling(volume, 60, np.max))
     vs_peak = ratio(volume, prev60)
     volume_ratio = ratio(rolling(volume, 5, np.mean), rolling(volume, 60, np.mean))
@@ -236,18 +244,20 @@ def features(data, filters=None):
         support_touches[20:] = np.sum(prior <= support[20:, None] * 1.015, axis=1)
     clear_support = (ratio(support, price) >= .95) & (support < price) & (support_touches >= 2)
     history_ready = (
-        covered & (np.isfinite(percentile) | np.isfinite(vs_peak))
+        covered & history_complete_120 & np.isfinite(percentile)
         & np.isfinite(volume_ratio) & np.isfinite(ma60_bias) & np.isfinite(avg_amplitude)
         & np.isfinite(max_dd) & np.isfinite(support) & np.isfinite(hist) & np.isfinite(rsi)
     )
     signal = (
-        base & low_volume & (avg_amplitude < 3.5) & (price > ma5) & (price > ma10)
+        base & history_ready & low_volume & (avg_amplitude < 3.5) & (price > ma5) & (price > ma10)
         & (ma60_bias >= -5) & (ma60_bias <= 8) & (momentum.sum(axis=0) >= 2)
         & (max_dd < 12) & clear_support
         & (price - support >= factor * .0099)
     )
     return {
-        "signal": signal, "covered": covered, "history_ready": history_ready, "percentile": percentile, "vs_peak": vs_peak,
+        "signal": signal, "covered": covered, "history_ready": history_ready,
+        "history_complete_120": history_complete_120, "history_complete": history_complete_120,
+        "percentile": percentile, "vs_peak": vs_peak,
         "volume_ratio": volume_ratio, "max_dd": max_dd, "support": ratio(support, factor),
         "momentum": momentum, "flow": flow, "close": price, "open": opens,
         "can_buy": tradeable & (open_price < data["limit_up"] - .005),
@@ -365,6 +375,8 @@ def candidate(record, sessions, as_of, slot):
     if not basic_match[-1]:
         return None, "rules_not_met"
     f = features(data, filters)
+    if not f["history_complete_120"][-1]:
+        return None, "insufficient_120d_history"
     if not f["signal"][-1]:
         return None, "rules_not_met"
     # A close review can use today's final mark for prior signals; intraday cannot.
@@ -411,7 +423,7 @@ def rank_candidates(rows):
     return [{**row, "rank": i} for i, row in enumerate(ordered[:TOP], 1)]
 
 
-def read_snapshot(root, day, slot, current):
+def read_snapshot(root, day, slot, current, *, evaluator=None):
     """Read one local, authorized batch. The manifest is published after the NDJSON."""
     folder = Path(root) / day
     stem = slot.replace(":", "")
@@ -443,7 +455,7 @@ def read_snapshot(root, day, slot, current):
             if not isinstance(code, str) or code in seen or len(seen) == universe:
                 raise ValueError("invalid or duplicate stock")
             seen.add(code)
-            row, reason = candidate(record, sessions, stamp, slot)
+            row, reason = (evaluator or candidate)(record, sessions, stamp, slot)
             counters[reason or "matched"] += 1
             if row:
                 rows.append(row)
@@ -457,10 +469,11 @@ def read_snapshot(root, day, slot, current):
 
 
 class GroundVolumeEngine:
-    def __init__(self, market, root=None, loader=read_snapshot):
+    def __init__(self, market, root=None, loader=read_snapshot, *, history_key=HISTORY_KEY):
         self.market = market
         self.root = root
         self.loader = loader
+        self.history_key = history_key
         self.running = None
         self.attempts = {}
 
@@ -469,7 +482,7 @@ class GroundVolumeEngine:
         day = current.date().isoformat()
         attempts = {key[1]: error for key, (_, error) in self.attempts.items() if key[0] == day}
         requested = SLOTS if slot == "latest" else (slot,)
-        cache = [entry for s in requested for entry in self.market.cache.history(f"{HISTORY_KEY}:{s}", 1)]
+        cache = [entry for s in requested for entry in self.market.cache.history(f"{self.history_key}:{s}", 1)]
         item = max(cache, key=lambda entry: entry[0])[1] if cache else None
         hm = current.strftime("%H:%M")
         due_slots = [s for s in requested if s <= hm]
@@ -499,7 +512,7 @@ class GroundVolumeEngine:
             return
         key = (day, slot)
         stamp = f"{day}T{slot}:00+08:00"
-        history_key = f"{HISTORY_KEY}:{slot}"
+        history_key = f"{self.history_key}:{slot}"
         if any(at == stamp for at, _ in self.market.cache.history(history_key, 1)):
             return
         if key in self.attempts and current < self.attempts[key][0]:

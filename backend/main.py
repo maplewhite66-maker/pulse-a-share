@@ -37,6 +37,7 @@ from backend.services.global_market import GlobalMarket
 from backend.services.fund_flow import describe_flow
 from backend.services.fund_flow_archive import FundFlowArchive
 from backend.services.ground_volume_engine import GroundVolumeEngine
+from backend.services.oversold_volume import OversoldVolumeEngine
 from backend.services.strategy_inputs import StrategyInputs
 from backend.services.sector_live_flow import SectorLiveFlow
 from backend.services.capital_profiler import CapitalProfiler
@@ -46,7 +47,7 @@ from backend.services.daily_lhb import DailyLhb, render_svg
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
-PULSE_VERSION = "4.2.1"
+PULSE_VERSION = "4.3.0"
 Mode = Literal["live", "demo"]
 Kind = Literal["industry", "concept", "region"]
 Span = Literal["today", "5d", "10d"]
@@ -602,6 +603,9 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
             app.state.ground_volume = GroundVolumeEngine(
                 app.state.market, ground_volume_root if ground_volume_root is not None else os.getenv("PULSE_GROUND_VOLUME_DIR")
             )
+            app.state.oversold_volume = OversoldVolumeEngine(
+                app.state.market, ground_volume_root if ground_volume_root is not None else os.getenv("PULSE_GROUND_VOLUME_DIR")
+            )
             inputs = StrategyInputs(strategy_root if strategy_root is not None else os.getenv("PULSE_ADVANCED_DATA_DIR"))
             app.state.flow_archive = FundFlowArchive(store.db)
             if transport is None:
@@ -614,7 +618,7 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
             app.state.release = release42.ReleaseArchive(app.state, inputs)
             background = [asyncio.create_task(worker.loop()) for worker in (
                 app.state.market.hourly, app.state.market.sessions, app.state.premarket, app.state.monitor,
-                app.state.ground_volume, app.state.sector_live, app.state.daily_lhb, app.state.release,
+                app.state.ground_volume, app.state.oversold_volume, app.state.sector_live, app.state.daily_lhb, app.state.release,
                 *((app.state.market.paper,) if paper_enabled else ()))]
             try:
                 yield
@@ -790,6 +794,19 @@ def create_app(*, database=None, transport=None, access=None, ground_volume_root
         else:
             data = req.app.state.ground_volume.results(now(), slot)
         packet = svc(req).local(mode, data, "Pulse 地量严选")
+        packet["is_stale"] = data["stale"]
+        packet["cached"] = data["result"] is not None
+        packet["market_time"] = data["result"]["as_of"] if data["result"] else None
+        return packet
+
+    @api.get("/api/strategy/oversold-volume")
+    async def oversold_volume_top20(req: Request, slot: Literal["latest", "15:15"] = "latest", mode: Mode = "live"):
+        if mode == "demo":
+            data = {"status": "live_only", "stale": False, "result": None, "expected_slot": None,
+                    "scheduled_slots": ["15:15"], "error": None}
+        else:
+            data = req.app.state.oversold_volume.results(now(), slot)
+        packet = svc(req).local(mode, data, "Pulse 超跌地量收盘核验")
         packet["is_stale"] = data["stale"]
         packet["cached"] = data["result"] is not None
         packet["market_time"] = data["result"]["as_of"] if data["result"] else None

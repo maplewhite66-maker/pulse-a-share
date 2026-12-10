@@ -27,8 +27,10 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.lock
       - run: python -m pip install -r backend/requirements.lock
+      - run: python -m pip install -r backend/requirements-dev.txt
       - run: python -m compileall -q backend
       - run: python -m unittest discover -s tests -v
+      - run: python -m pytest -q
 
   frontend:
     name: Frontend tests and build
@@ -49,3 +51,35 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: node --experimental-strip-types --test tests/*.test.mjs
       - run: npm run build
+
+  browser:
+    name: Mobile and desktop strategy views
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r backend/requirements.lock playwright==1.65.3
+      - run: python -m playwright install --with-deps chromium
+      - name: Verify missing-input states and synthetic render-only fixtures locally
+        env:
+          PULSE_ACCESS: local
+          PULSE_DB: ':memory:'
+          PULSE_SCHEDULER: '0'
+          PULSE_MONITOR: '0'
+          PULSE_SECTOR_FLOW: '0'
+          PULSE_LHB_SCHEDULER: '0'
+        run: |
+          python -m uvicorn backend.main:app --host 127.0.0.1 --port 8766 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:8766/healthz > /dev/null; then break; fi
+            sleep 1
+          done
+          python scripts/check_strategy_ui.py --screenshots /tmp/pulse-ui --synthetic

@@ -270,6 +270,40 @@ footer summary {cursor:pointer}
 .ground-volume-table td {vertical-align:top}
 .ground-volume-table td .micro {display:block}
 .ground-volume-table td details {margin-top:4px}
+.ground-backtest-method {margin:0;line-height:1.7}
+.ground-volume-cards {display:none}
+.ground-volume-card {min-width:0;border:1px solid #304457;border-radius:8px;background:#101d2b;padding:14px}
+.ground-volume-card header {display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.ground-volume-card header>div {min-width:0}
+.ground-volume-card header small {display:block;margin-top:4px;color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+.ground-volume-card .row-link {font-size:16px;margin-left:6px}
+.ground-card-price {display:grid;text-align:right;gap:3px;flex-shrink:0;font-family:var(--mono)}
+.ground-card-price strong {font-size:19px}
+.ground-card-price b {font-size:12px}
+.ground-card-time {margin:10px 0;color:var(--muted);font:10px var(--mono);overflow-wrap:anywhere}
+.ground-volume-card dl {display:grid;grid-template-columns:1fr 1fr;gap:11px 9px;margin:12px 0}
+.ground-volume-card dl>div {min-width:0}
+.ground-volume-card dt {font-size:10px;color:var(--muted);margin-bottom:4px}
+.ground-volume-card dd {margin:0;font:12px var(--mono);overflow-wrap:anywhere}
+.ground-volume-card dd small {font-size:10px;color:var(--muted)}
+.ground-card-signals {color:var(--accent);font-size:11px;margin:10px 0}
+.ground-card-levels {font-size:12px;line-height:1.8;padding:9px 0;border-top:1px solid #2a3b4e}
+.ground-card-levels small {display:block;color:var(--muted);font-size:10px}
+.ground-volume-card details {font-size:11px;color:var(--muted);line-height:1.8;margin:4px 0 10px}
+.ground-volume-card summary {color:var(--text);cursor:pointer}
+.ground-volume-card .button-row {display:flex;gap:7px;flex-wrap:wrap}
+@media (max-width:700px) {
+  .ground-volume-table {display:none}
+  .ground-volume-cards {display:grid;gap:10px;padding:12px}
+  #ground-volume .research-head {flex-wrap:wrap;padding:16px 12px 12px}
+  #ground-volume .research-head h2 {font-size:20px}
+  #ground-volume .research-bar {padding:10px 12px;gap:10px;width:100%}
+  #ground-volume .research-bar .tabs {flex-wrap:wrap;max-width:100%}
+  #ground-volume .research-bar .tabs button {white-space:normal;min-height:34px}
+  #ground-volume .screen-summary {padding:10px 12px}
+  #ground-volume .research-foot {padding:10px 12px;line-height:1.7;overflow-wrap:anywhere}
+  .ground-volume-card .btn {min-height:36px}
+}
 .stream-chart {height:clamp(270px,38vw,450px);margin:8px 14px;min-width:0}
 .sector-stream-inline .stream-chart {height:320px;margin-inline:8px}
 .v4-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;padding:14px 20px}
